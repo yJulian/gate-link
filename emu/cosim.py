@@ -9,7 +9,9 @@ process registers as one consumer that
 - drives the input pins (GpioClaim.drive_pins): buttons, radio, wind sensor,
   light barriers - active-low, like the real board;
 - watches the relay/lamp outputs (GpioClaim.watch_pins): every edge arrives
-  stamped with its exact emulated time.
+  stamped with its exact emulated time;
+- optionally puts voltages on analog pads (AnalogClaim + AnalogWave), e.g.
+  a current clamp's output, computed per time step by `before_step`.
 
 The wire format is proto/esp_cosim.proto of the esp-emulator repository,
 encoded by hand (no protobuf dependency), following its
@@ -100,13 +102,16 @@ _GPIO_DRIVE = 6
 _CHIP_RESET = 9
 _TIME_GRANT = 40
 _TIME_WAITING = 41
+_ANALOG_WAVE = 42
 
 _PROTO_VERSION = 1
 
 
-def _register(name: str, drive_pins, watch_pins) -> bytes:
+def _register(name: str, drive_pins, watch_pins, analog_pins=()) -> bytes:
     gpio = _field(1, _mask(drive_pins)) + _field(2, _mask(watch_pins))
     claims = _ld(3, _ld(1, gpio)) + _ld(3, _ld(23, b""))  # Claim.gpio, Claim.time
+    for pin in analog_pins:
+        claims += _ld(3, _ld(5, _field(1, pin)))  # Claim.analog
     reg = _field(1, _PROTO_VERSION) + _ld(2, name.encode()) + claims
     return _ld(_REGISTER, reg)
 
@@ -114,6 +119,12 @@ def _register(name: str, drive_pins, watch_pins) -> bytes:
 def _gpio_drive(at_ns: int, pin: int, level: bool) -> bytes:
     g = _field(1, pin) + _field(2, int(level))
     return _field(_SIM_TIME, at_ns) + _ld(_GPIO_DRIVE, g)
+
+
+def _analog_wave(at_ns: int, pin: int, period_ns: int, millivolts) -> bytes:
+    packed = b"".join(_varint(max(0, int(mv))) for mv in millivolts)
+    w = _field(1, pin) + _field(2, period_ns) + _ld(3, packed)
+    return _field(_SIM_TIME, at_ns) + _ld(_ANALOG_WAVE, w)
 
 
 def _time_grant(advance_ns: int) -> bytes:
@@ -176,12 +187,18 @@ class Emulator:
         quantum_ms: float = 10.0,
         hostfwd: dict[int, int] | None = None,
         extra_args: tuple[str, ...] = (),
+        analog_pins=(),
     ):
         self._tmp = tempfile.mkdtemp(prefix="gate-emu-")
         self._image = os.path.join(self._tmp, "flash.bin")
         shutil.copyfile(image, self._image)
         self.drive_pins = tuple(drive_pins)
         self.watch_pins = tuple(watch_pins)
+        self.analog_pins = tuple(analog_pins)
+        # Called as before_step(start_ns, length_ns) right before the chip is
+        # granted each step: the place to send what the chip should see
+        # during it (e.g. analog_wave), from the levels it left.
+        self.before_step = None
         self.quantum_ns = int(quantum_ms * MS)
 
         self.now_ns = 0  # emulated time the chip is stopped at
@@ -220,12 +237,16 @@ class Emulator:
         atexit.register(self.close)
 
         self._sock = self._connect(port)
+        # Several small messages go out per step (waves, drives, the grant)
+        # before we wait for the answer: without this, Nagle holds each one
+        # back for the peer's delayed ACK - tens of ms per step.
+        self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         # The chip only stops for us, so a silent socket means the emulator
         # is stuck (e.g. a user-net TCP connect blocking it): fail, don't hang.
         self._sock.settimeout(self.STALL_TIMEOUT_S)
         self._control_sock = self._connect(control_port)
         self._control = self._control_sock.makefile("rw", newline="\n")
-        self._send(_register("gate-link-test", self.drive_pins, self.watch_pins))
+        self._send(_register("gate-link-test", self.drive_pins, self.watch_pins, self.analog_pins))
         self._handshake()
         # The chip stands still at registration until we grant time; keep
         # every input released (high = not pressed / barrier clear).
@@ -360,7 +381,10 @@ class Emulator:
         time (so watched levels and the log are current at every step)."""
         end = self.now_ns + int(ms * MS)
         while self.now_ns < end:
-            self._send(_time_grant(min(self.quantum_ns, end - self.now_ns)))
+            step = min(self.quantum_ns, end - self.now_ns)
+            if self.before_step is not None:
+                self.before_step(self.now_ns, step)
+            self._send(_time_grant(step))
             self._wait_stopped()
 
     def run_until(self, predicate, timeout_ms: float, step_ms: float = 10) -> bool:
@@ -388,6 +412,11 @@ class Emulator:
         """Drive an input pin, now or `after_ms` from now (exact: the chip
         is stopped while we schedule)."""
         self._send(_gpio_drive(self.now_ns + int(after_ms * MS), pin, level))
+
+    def analog_wave(self, pin: int, at_ns: int, period_ns: int, millivolts):
+        """Voltages on a claimed analog pad: millivolts[k] from at_ns + k *
+        period_ns, the last one held (at most 4096)."""
+        self._send(_analog_wave(at_ns, pin, period_ns, millivolts))
 
     def press(self, pin: int, hold_ms: float = 200):
         """Press an active-low button for `hold_ms`, letting time run."""
