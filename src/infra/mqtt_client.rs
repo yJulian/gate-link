@@ -21,6 +21,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::net::IpAddr;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_net::dns::DnsQueryType;
@@ -74,6 +75,8 @@ struct OutgoingMessage {
 static INCOMING: Channel<CriticalSectionRawMutex, IncomingMessage, QUEUE_DEPTH> = Channel::new();
 static OUTGOING: Channel<CriticalSectionRawMutex, OutgoingMessage, OUTGOING_DEPTH> = Channel::new();
 static CONNECTED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// Whether a broker connection is up right now (see [`is_connected`]).
+static IS_CONNECTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug)]
 pub struct Subscription {
@@ -128,6 +131,13 @@ pub fn publish(topic: impl Into<String>, payload: impl Into<Vec<u8>>, qos: QoS, 
             }
         }
     }
+}
+
+/// Whether the broker connection is up right now. For messages only worth
+/// sending live (measurements): queued while offline they'd only push out
+/// state that matters, and be stale by the time they're sent.
+pub fn is_connected() -> bool {
+    IS_CONNECTED.load(Ordering::Relaxed)
 }
 
 /// Waits until the next successful (re)connect to the broker, including
@@ -188,7 +198,9 @@ async fn resolve(stack: Stack<'_>, host: &str) -> Option<IpAddr> {
 #[embassy_executor::task]
 pub async fn task(stack: Stack<'static>, cfg: AppConfig) {
     loop {
-        if let Err(err) = run_once(stack, &cfg).await {
+        let result = run_once(stack, &cfg).await;
+        IS_CONNECTED.store(false, Ordering::Relaxed);
+        if let Err(err) = result {
             log::warn!("MQTT connection lost: {err}");
         }
         Timer::after(RECONNECT_DELAY).await;
@@ -241,6 +253,7 @@ async fn run_once(stack: Stack<'static>, cfg: &AppConfig) -> Result<(), &'static
     // Whatever piled up while offline is stale; the app republishes the
     // current state in response to CONNECTED.
     while OUTGOING.try_receive().is_ok() {}
+    IS_CONNECTED.store(true, Ordering::Relaxed);
     CONNECTED.signal(());
 
     loop {

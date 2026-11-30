@@ -134,6 +134,7 @@ fn state_after_boot() {
             (COVER_STATE_TOPIC, "closed"),
             (WIND_STATE_TOPIC, "OFF"),
             (BARRIER_BYPASS_STATE_TOPIC, "OFF"),
+            (OBSTACLE_STATE_TOPIC, "OFF"),
         ]
     );
 }

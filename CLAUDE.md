@@ -17,7 +17,7 @@ ESP32 lives in three hardware-independent workspace crates that *are*
 unit-tested on the host:
 
 - `gate-core` — gate control: relay timing, safety inputs, barrier bypass,
-  warning light, input debouncing.
+  warning light, input debouncing, motor current monitoring.
 - `app-core` — provisioning config + form, MQTT topics/commands/state, HA
   discovery configs, the flash record format.
 - `vendor/mqtt-async-embedded` — the patched MQTT client (wire format,
@@ -29,7 +29,23 @@ cargo fmt --all -- --check         # CI also runs this
 cargo clippy --all-features --workspace -- -D warnings   # CI: warnings are hard errors
 cargo test-core                    # CI: host unit tests of the three crates above (alias, see below)
 cargo run                          # builds + flashes + monitors via espflash (see .cargo/config.toml runner)
+emu/run.sh                         # builds the real image and runs it in esp-emu (>= 1.3.0), see below
+emu/play.sh [--mqtt]               # the same image interactively: web page on http://127.0.0.1:8765
 ```
+
+`emu/` holds end-to-end tests of the *built firmware* in esp-emu (CI job
+`emulator-tests`): `emu/cosim.py` drives the input GPIOs and records every
+relay/lamp edge over esp-emu's co-simulation socket, in lockstep (it holds
+the emulated clock). `emu/test_gate.py` asserts pin mapping, debouncing,
+task wiring, relay interlocks and flash persistence across a chip reset;
+`emu/test_network.py` provisions through the firmware's soft AP and drives
+the gate over MQTT against a local mosquitto; `emu/test_current.py` feeds
+modelled 50 Hz clamp signals into the ADC pads. `emu/play.sh` runs the same
+image interactively in real time, with a local web page to work the inputs
+and the modelled leaves by hand (`emu/interactive.py`/`.html`; only that
+page's loop thread touches the emulator, the HTTP handlers queue commands). Gate *behaviour* still gets
+its test in `gate-core`; add an emu test when the wiring in `main.rs`, the
+hardware path or the network path matters. See `emu/README.md`.
 
 `cargo test-core` is an alias in `.cargo/config.toml`: plain `cargo test`
 doesn't work because the default target is xtensa and the global `build-std`
@@ -51,8 +67,9 @@ The toolchain is pinned via `rust-toolchain.toml` to the `esp` channel
 (installed with [`espup`](https://github.com/esp-rs/espup)), and the target
 (`xtensa-esp32s3-none-elf`) plus `build-std` are set in `.cargo/config.toml` —
 `cargo build` with no `--target` already does the right thing. CI
-(`.github/workflows/rust_ci.yml`) runs build/fmt/clippy on `esp-rs/xtensa-toolchain`
-for every push to `main` and every PR.
+(`.github/workflows/rust_ci.yml`) runs build/fmt/clippy/test-core on
+`esp-rs/xtensa-toolchain`, plus the `emu/` tests in esp-emu, for every push
+to `main` and every PR.
 
 ## Architecture
 
@@ -65,8 +82,9 @@ Three-layer split, enforced by module docs (`src/app/mod.rs`,
 - **`app/`** — what the device does with the MQTT connection `infra` provides:
   the central inbound message handler and HA discovery config publishing.
 - **`physical/`** — GPIO-level gate control: wiring the `gate-core` logic to
-  real relay outputs, the timing constants (`gate_config.rs`), and generic
-  debounced input watchers.
+  real relay outputs, the timing constants (`gate_config.rs`), generic
+  debounced input watchers, and the motor current clamps on ADC1
+  (`current.rs`).
 
 `src/lib.rs` just re-exports these three plus the `mk_static!` macro
 (promotes a runtime value to `&'static mut` via a leaked `StaticCell` — the
@@ -167,6 +185,41 @@ task that persists each settled `Snapshot` to flash.
   everything except barrier 1; barrier 1 always stops; barrier 2 only blocks
   closing. `impulse` is resolved inside the gate task (moving → stop; closed
   → open; open → close; stopped mid-travel → opposite of last direction).
+- Motor current monitoring (`gate_core::current`, enabled with
+  `Gate::with_current_monitoring(gate_config::CURRENT_LIMITS)`): one
+  SCT-013 clamp per leaf on GPIO1/2 (ADC1). `physical::current` samples at
+  500 Hz, makes an RMS value (`RmsWindow`) every 100 ms and feeds it to
+  `Controls::current_sample`; while both motors are off it only measures
+  one window per second (so the CPU can sleep). Inside `Gate::drive` a
+  per-leaf `LeafGuard` ignores the inrush, learns the running current and
+  trips on a sustained rise: in the last `end_zone_percent` of the travel
+  that's the end stop (`Motor::reached_end` stops the leaf and sets its
+  position to the exact end), elsewhere an obstacle (both stop, `obstacle`
+  flag set, then `Gate::run` backs off once with `drive(opposite,
+  Some(obstacle_reverse))`, where a leaf skips its initial delay if the
+  other one doesn't move). `SensorCheck` distrusts a clamp that reads
+  current with its motor off; that leaf then runs on time alone.
+  Travel times are learned per leaf and direction (`Motor::learn`,
+  `Gate::travel_times`). Only a whole travel counts: one that started at
+  an end the current confirmed (`at_confirmed_end`, cleared by any other
+  stop) and ended at the other, minus `hold + rms_window`, within
+  60–140 % of the configured time, averaged in by a quarter. Learned times
+  replace the configured ones everywhere (estimate, run time, end zone).
+  Until a direction is learned, `uncalibrated_end_zone_percent` applies.
+  A leaf whose time is up while samples still arrive looks
+  `end_search_percent` longer. Interruptions: `Motor::stop` (a command,
+  barrier, the other leaf's obstacle) never leaves a leaf at the end it
+  was heading for (254/1, so the next command still drives it there) —
+  only `finish` (run time up) or `reached_end` (current) set an end; an
+  obstacle leaf is placed where it stalled (`stalled(hold + rms_window)`).
+  Every run not ending at a confirmed end adds to the leaf's `drift`
+  (10 % of the estimated distance, ⅔ before learning, +3 per run); the end
+  zone widens by it (capped at `max_end_zone_percent`) and the end search
+  by its time, until the next confirmed end resets it. The firmware keeps them in their own flash
+  record (`LearnedTravelTimes`, key 3), so `GateState`'s format is
+  unchanged. Gate
+  scenarios with a physical leaf model are in
+  `gate-core/src/gate/current_tests.rs`.
 - `set_barrier_bypass` (MQTT switch, or a press on the IN7 input) arms a
   one-shot bypass: the next movement that energizes a motor ignores both
   light barriers, then the bypass clears itself. It is never persisted.

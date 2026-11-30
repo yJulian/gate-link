@@ -12,6 +12,7 @@ use embassy_executor::Spawner;
 use embassy_net::StackResources;
 use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Timer};
+use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcConfig, Attenuation};
 use esp_hal::clock::CpuClock;
 use esp_hal::gpio::{AnyPin, Input, InputConfig, Level, Output, OutputConfig, Pin, Pull};
 use esp_hal::timer::timg::TimerGroup;
@@ -84,9 +85,9 @@ async fn main(spawner: Spawner) -> ! {
     //
     // ESP32-S3 pins that must stay free here: strapping pins (GPIO0/3/45/46),
     // USB D-/D+ (GPIO19/20), UART0 console (GPIO43/44), the module's
-    // flash/PSRAM (GPIO26-37), the devkit's RGB LED (GPIO38/48), and ADC1
-    // (GPIO1-10, minus the ones used as inputs below) for motor current
-    // sensing later - ADC2 can't be used while Wi-Fi is on.
+    // flash/PSRAM (GPIO26-37), the devkit's RGB LED (GPIO38/48). Analog
+    // inputs must be on ADC1 (GPIO1-10): ADC2 can't be used while Wi-Fi is
+    // on. GPIO1/2 are the motor current clamps (see `physical::current`).
     //
     // Relay outputs come first, before anything else, so the motors are
     // guaranteed off as early as possible after reset.
@@ -166,6 +167,15 @@ async fn main(spawner: Spawner) -> ! {
             .unwrap(),
     );
     spawner.spawn(physical::gate::warning_light_task(warning_light).unwrap());
+
+    // Motor current clamps on ADC1 (11 dB: 0..~3.1 V, curve-calibrated to mV).
+    let mut adc_config = AdcConfig::new();
+    let clamp_a =
+        adc_config.enable_pin_with_cal::<_, AdcCalCurve<_>>(peripherals.GPIO1, Attenuation::_11dB);
+    let clamp_b =
+        adc_config.enable_pin_with_cal::<_, AdcCalCurve<_>>(peripherals.GPIO2, Attenuation::_11dB);
+    let adc = Adc::new(peripherals.ADC1, adc_config);
+    spawner.spawn(physical::current::task(adc, clamp_a, clamp_b).unwrap());
 
     let (wifi_controller, interfaces) =
         match esp_radio::wifi::new(peripherals.WIFI, Default::default()) {

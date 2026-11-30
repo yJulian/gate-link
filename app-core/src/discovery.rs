@@ -1,6 +1,7 @@
 //! Home Assistant MQTT Discovery configs, so the gate, its wind-lock sensor,
-//! the wind-lock-reset button and the light barrier bypass switch show up as
-//! entities without manual YAML.
+//! the wind-lock-reset button, the light barrier bypass switch, the obstacle
+//! sensor and the two motor currents show up as entities without manual
+//! YAML.
 //!
 //! <https://www.home-assistant.io/integrations/mqtt/#mqtt-discovery>
 
@@ -49,6 +50,17 @@ struct BinarySensorConfig {
 }
 
 #[derive(Serialize)]
+struct SensorConfig {
+    name: &'static str,
+    unique_id: &'static str,
+    device_class: &'static str,
+    unit_of_measurement: &'static str,
+    state_class: &'static str,
+    state_topic: &'static str,
+    device: Device,
+}
+
+#[derive(Serialize)]
 struct ButtonConfig {
     name: &'static str,
     unique_id: &'static str,
@@ -75,7 +87,8 @@ fn json(config: &impl Serialize) -> Vec<u8> {
 
 /// Every discovery `(topic, payload)` to publish retained: the gate cover,
 /// the wind-lock sensor, the barrier bypass switch, the wind-lock reset
-/// button, and an empty payload that removes the retired spare-input sensor.
+/// button, the obstacle sensor, both motor currents, and an empty payload
+/// that removes the retired spare-input sensor.
 /// `sw_version` is shown as the device's firmware version in HA.
 pub fn configs(sw_version: &'static str) -> Vec<(&'static str, Vec<u8>)> {
     let device = Device {
@@ -135,6 +148,38 @@ pub fn configs(sw_version: &'static str) -> Vec<(&'static str, Vec<u8>)> {
         device,
     };
 
+    // Set when the motor current stopped a movement away from the ends
+    // (see `gate_core::Controls::obstacle`); cleared by the next movement.
+    let obstacle = BinarySensorConfig {
+        name: "Obstacle",
+        unique_id: "mqtt_gate_obstacle",
+        device_class: Some("problem"),
+        state_topic: OBSTACLE_STATE_TOPIC,
+        payload_on: ON_PAYLOAD,
+        payload_off: OFF_PAYLOAD,
+        device,
+    };
+
+    let current = |name, unique_id, state_topic| SensorConfig {
+        name,
+        unique_id,
+        device_class: "current",
+        unit_of_measurement: "A",
+        state_class: "measurement",
+        state_topic,
+        device,
+    };
+    let current_a = current(
+        "Motor Current Leaf A",
+        "mqtt_gate_current_a",
+        CURRENT_A_STATE_TOPIC,
+    );
+    let current_b = current(
+        "Motor Current Leaf B",
+        "mqtt_gate_current_b",
+        CURRENT_B_STATE_TOPIC,
+    );
+
     alloc::vec![
         (COVER_CONFIG_TOPIC, json(&cover)),
         (WIND_CONFIG_TOPIC, json(&wind)),
@@ -142,6 +187,9 @@ pub fn configs(sw_version: &'static str) -> Vec<(&'static str, Vec<u8>)> {
         (SPARE_INPUT_CONFIG_TOPIC, Vec::new()),
         (BARRIER_BYPASS_CONFIG_TOPIC, json(&barrier_bypass)),
         (BUTTON_CONFIG_TOPIC, json(&reset_anemometer)),
+        (OBSTACLE_CONFIG_TOPIC, json(&obstacle)),
+        (CURRENT_A_CONFIG_TOPIC, json(&current_a)),
+        (CURRENT_B_CONFIG_TOPIC, json(&current_b)),
     ]
 }
 
