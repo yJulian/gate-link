@@ -9,7 +9,7 @@ use embedded_hal::digital::OutputPin;
 use log::{info, warn};
 
 use crate::current::{CurrentLimits, LeafGuard};
-use crate::motor::{Direction, Motor};
+use crate::motor::{Direction, Learned, Motor};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GateCommand {
@@ -30,6 +30,17 @@ pub enum CoverState {
     Opening,
     Closed,
     Closing,
+}
+
+/// Real travel times learned from the motor current (see
+/// [`Gate::travel_times`]), per leaf and direction. Not part of the
+/// [`Snapshot`]: the firmware persists them separately.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct TravelTimes {
+    pub a_open: Option<Duration>,
+    pub a_close: Option<Duration>,
+    pub b_open: Option<Duration>,
+    pub b_close: Option<Duration>,
 }
 
 /// One of the two gate leaves.
@@ -355,8 +366,9 @@ enum Outcome {
 enum Phase {
     /// Waiting out its initial delay (and/or the reverse pause) until this instant.
     Waiting(Instant),
-    /// Energized until this instant.
-    Running(Instant),
+    /// Energized until this instant; `true` once that was extended to keep
+    /// looking for an end stop the current didn't show yet.
+    Running(Instant, bool),
     /// Finished, or never needed to move.
     Done,
 }
@@ -414,6 +426,34 @@ impl<'c, P: OutputPin<Error = Infallible>> Gate<'c, P> {
     pub fn with_current_monitoring(mut self, limits: CurrentLimits) -> Self {
         self.limits = Some(limits);
         self
+    }
+
+    /// Restores travel times learned before a reboot (implausible ones,
+    /// e.g. after the configured times changed a lot, are dropped).
+    pub fn with_travel_times(mut self, times: TravelTimes) -> Self {
+        let restore = |motor: &mut Motor<P>, direction, time: Option<Duration>| {
+            if let Some(time) = time {
+                motor.restore_learned_duration(direction, time);
+            }
+        };
+        restore(&mut self.a, Direction::Opening, times.a_open);
+        restore(&mut self.a, Direction::Closing, times.a_close);
+        restore(&mut self.b, Direction::Opening, times.b_open);
+        restore(&mut self.b, Direction::Closing, times.b_close);
+        self
+    }
+
+    /// The real travel times learned so far: with current monitoring, every
+    /// whole travel from one current-confirmed end stop to the other
+    /// measures one. They replace the configured times for the position
+    /// estimate, the run time and the end zone.
+    pub fn travel_times(&self) -> TravelTimes {
+        TravelTimes {
+            a_open: self.a.learned_duration(Direction::Opening),
+            a_close: self.a.learned_duration(Direction::Closing),
+            b_open: self.b.learned_duration(Direction::Opening),
+            b_close: self.b.learned_duration(Direction::Closing),
+        }
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -542,7 +582,7 @@ impl<'c, P: OutputPin<Error = Infallible>> Gate<'c, P> {
                 let mut obstacle = false;
                 for (leaf, motor, phase, guard) in leaves.iter_mut() {
                     let leaf = *leaf;
-                    let Phase::Running(_) = *phase else {
+                    let Phase::Running(..) = *phase else {
                         continue;
                     };
                     let (seq, ma) = controls.current(leaf);
@@ -550,9 +590,34 @@ impl<'c, P: OutputPin<Error = Infallible>> Gate<'c, P> {
                         continue;
                     }
                     guard.stop();
-                    if motor.in_end_zone(direction, limits.end_zone_percent, now) {
+                    let end_zone = if motor.is_calibrated(direction) {
+                        limits.end_zone_percent
+                    } else {
+                        limits.uncalibrated_end_zone_percent
+                    };
+                    if motor.in_end_zone(direction, end_zone, now) {
                         info!("Leaf {leaf:?} reached its end stop ({ma} mA)");
-                        motor.reached_end(direction);
+                        if let Some(ran) = motor.reached_end(direction) {
+                            // The current trips `hold` after the first window
+                            // over the threshold, which ends about one window
+                            // after the stall began (the window it began in
+                            // counts once it's a third or so stalled).
+                            let lag = limits.hold + limits.rms_window;
+                            let travel = ran.checked_sub(lag).unwrap_or(ran);
+                            match motor.learn(direction, travel) {
+                                Learned::First(t) | Learned::Updated(t) => {
+                                    info!(
+                                        "Leaf {leaf:?} {direction:?}: travel time {} ms",
+                                        t.as_millis()
+                                    )
+                                }
+                                Learned::Implausible => warn!(
+                                    "Leaf {leaf:?} {direction:?}: ignoring a travel time of {} ms, \
+                                     too far from the configured one",
+                                    travel.as_millis()
+                                ),
+                            }
+                        }
                         controls.set_energized(leaf, false);
                         *phase = Phase::Done;
                     } else {
@@ -580,12 +645,31 @@ impl<'c, P: OutputPin<Error = Infallible>> Gate<'c, P> {
                             // Samples from before the start don't count.
                             guard.is_new(controls.current(leaf).0);
                             moved = true;
-                            Phase::Running(now + back_off.map_or(run_time, |max| run_time.min(max)))
+                            Phase::Running(
+                                now + back_off.map_or(run_time, |max| run_time.min(max)),
+                                false,
+                            )
                         }
                         None => Phase::Done,
                     };
                 }
-                if let Phase::Running(stop_at) = *phase
+                if let Phase::Running(stop_at, false) = *phase
+                    && now >= stop_at
+                    && back_off.is_none()
+                    && let Some(limits) = &limits
+                    && guard.monitored(limits, now)
+                {
+                    // Time's up, but the current is watched and showed no
+                    // end stop yet: the leaf is slower than its travel time.
+                    let search =
+                        motor.travel_time(direction) * limits.end_search_percent as u32 / 100;
+                    info!(
+                        "Leaf {leaf:?}: no end stop yet, looking {} ms longer",
+                        search.as_millis()
+                    );
+                    *phase = Phase::Running(stop_at + search, true);
+                }
+                if let Phase::Running(stop_at, _) = *phase
                     && now >= stop_at
                 {
                     motor.stop();
@@ -594,7 +678,7 @@ impl<'c, P: OutputPin<Error = Infallible>> Gate<'c, P> {
                     *phase = Phase::Done;
                 }
                 let deadline = match *phase {
-                    Phase::Waiting(at) | Phase::Running(at) => at,
+                    Phase::Waiting(at) | Phase::Running(at, _) => at,
                     Phase::Done => continue,
                 };
                 next_deadline = Some(next_deadline.map_or(deadline, |next| next.min(deadline)));

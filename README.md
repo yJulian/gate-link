@@ -73,6 +73,19 @@ stop, then back off for up to 2 s, in the order that undoes the movement
 (not while the wind lock holds the gate open). All thresholds are in
 `src/physical/gate_config.rs` (`CURRENT_LIMITS`; `None` turns it off).
 
+The two leaves may differ in length and speed, and so may opening and
+closing: each leaf and direction is handled on its own. Their real travel
+times are learned, too. Every whole travel from one end stop to the other
+(both confirmed by the current) measures one, averaged in by a quarter, and
+kept in flash. From then on, the position estimate, the run time and the
+end zone use it instead of the configured time. So the durations in
+`gate_config.rs` only need to be within about ±40 %:
+
+- Until a direction is learned, the end zone is 40 % wide, so a leaf
+  faster than configured doesn't take its own end stop for an obstacle.
+- A leaf slower than configured looks for its end stop up to 25 % longer,
+  but only while its clamp delivers readings.
+
 A clamp that reads current while its motor is off (no bias circuit, a
 floating pin) is not trusted: that leaf runs on time alone, as before. So
 a board without the clamp circuit behaves exactly like one without

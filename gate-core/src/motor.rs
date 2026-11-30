@@ -37,7 +37,38 @@ pub struct LeafTiming {
 #[derive(Clone, Copy, PartialEq)]
 enum State {
     Idle,
-    Running(Direction, Instant),
+    Running {
+        direction: Direction,
+        since: Instant,
+        /// Started at the opposite end, confirmed by the motor current:
+        /// if this run ends at a confirmed end too, it was one whole
+        /// travel, and its duration is the leaf's real travel time.
+        from_confirmed_end: bool,
+    },
+}
+
+fn dir_index(direction: Direction) -> usize {
+    match direction {
+        Direction::Opening => 0,
+        Direction::Closing => 1,
+    }
+}
+
+/// A learned travel time is only taken within these bounds of the
+/// configured one (percent): far outside them, the measurement is more
+/// likely wrong (an obstacle taken for the end stop) than the setting.
+const LEARN_MIN_PERCENT: u64 = 60;
+const LEARN_MAX_PERCENT: u64 = 140;
+
+/// What became of a measured travel time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Learned {
+    /// The first one for this direction: taken as it is.
+    First(Duration),
+    /// Averaged into the one learned before.
+    Updated(Duration),
+    /// Outside the plausible range around the configured time: ignored.
+    Implausible,
 }
 
 /// One gate leaf driven by an open relay and a close relay. There is no
@@ -59,6 +90,13 @@ pub struct Motor<P> {
     state: State,
     /// When the relays were last released after running, for `reverse_pause`.
     stopped_at: Option<Instant>,
+    /// Real travel time per direction ([`dir_index`]), learned from whole
+    /// travels between two current-confirmed end stops; replaces the
+    /// configured one wherever a travel time is used.
+    learned: [Option<Duration>; 2],
+    /// The leaf stopped at an end the motor current confirmed (rather than
+    /// one only reached by the time-based estimate).
+    at_confirmed_end: bool,
 }
 
 impl<P: OutputPin<Error = Infallible>> Motor<P> {
@@ -81,6 +119,8 @@ impl<P: OutputPin<Error = Infallible>> Motor<P> {
             reverse_pause,
             state: State::Idle,
             stopped_at: None,
+            learned: [None, None],
+            at_confirmed_end: false,
         }
     }
 
@@ -90,11 +130,66 @@ impl<P: OutputPin<Error = Infallible>> Motor<P> {
         self.position
     }
 
+    /// Travel time end to end in `direction`: the learned one if there is
+    /// one, else the configured one.
     fn full_duration(&self, direction: Direction) -> Duration {
+        self.learned[dir_index(direction)].unwrap_or(self.configured_duration(direction))
+    }
+
+    fn configured_duration(&self, direction: Direction) -> Duration {
         match direction {
             Direction::Opening => self.timing.open_duration,
             Direction::Closing => self.timing.close_duration,
         }
+    }
+
+    /// Travel time end to end in `direction`, as the leaf uses it now.
+    pub(crate) fn travel_time(&self, direction: Direction) -> Duration {
+        self.full_duration(direction)
+    }
+
+    /// The real travel time learned for `direction`, if any.
+    pub fn learned_duration(&self, direction: Direction) -> Option<Duration> {
+        self.learned[dir_index(direction)]
+    }
+
+    /// Restores a travel time learned before a reboot (from flash). Ignored
+    /// if implausible for the configured one (the setting changed since).
+    pub fn restore_learned_duration(&mut self, direction: Direction, duration: Duration) {
+        if self.plausible(direction, duration) {
+            self.learned[dir_index(direction)] = Some(duration);
+        }
+    }
+
+    fn plausible(&self, direction: Direction, duration: Duration) -> bool {
+        let configured = self.configured_duration(direction).as_millis();
+        let ms = duration.as_millis();
+        ms * 100 >= configured * LEARN_MIN_PERCENT && ms * 100 <= configured * LEARN_MAX_PERCENT
+    }
+
+    /// Takes in a measured whole travel: the first one as it is, later ones
+    /// averaged in by a quarter (so one odd run can't throw it far off).
+    pub(crate) fn learn(&mut self, direction: Direction, measured: Duration) -> Learned {
+        if !self.plausible(direction, measured) {
+            return Learned::Implausible;
+        }
+        let slot = &mut self.learned[dir_index(direction)];
+        let learned = match *slot {
+            None => Learned::First(measured),
+            Some(old) => {
+                let (old, new) = (old.as_millis() as i64, measured.as_millis() as i64);
+                Learned::Updated(Duration::from_millis((old + (new - old) / 4) as u64))
+            }
+        };
+        if let Learned::First(d) | Learned::Updated(d) = learned {
+            *slot = Some(d);
+        }
+        learned
+    }
+
+    /// Whether a real travel time has been learned for `direction`.
+    pub(crate) fn is_calibrated(&self, direction: Direction) -> bool {
+        self.learned[dir_index(direction)].is_some()
     }
 
     /// Delay between a command in `direction` and this leaf starting to move.
@@ -132,7 +227,12 @@ impl<P: OutputPin<Error = Infallible>> Motor<P> {
     /// Where the leaf is right now by the time-based estimate - `position`
     /// plus whatever the running relay has moved it since it was energized.
     pub(crate) fn estimated_position(&self, now: Instant) -> u8 {
-        let State::Running(direction, start) = self.state else {
+        let State::Running {
+            direction,
+            since: start,
+            ..
+        } = self.state
+        else {
             return self.position;
         };
         let full = self.full_duration(direction).as_millis().max(1);
@@ -156,12 +256,24 @@ impl<P: OutputPin<Error = Infallible>> Motor<P> {
 
     /// The leaf is at its end stop in `direction` (the motor current said
     /// so): releases the relays and corrects the position to that end.
-    pub(crate) fn reached_end(&mut self, direction: Direction) {
+    /// Returns how long it ran if that was one whole travel, from the other
+    /// confirmed end - its real travel time (plus the detection delay).
+    pub(crate) fn reached_end(&mut self, direction: Direction) -> Option<Duration> {
+        let whole_travel = match self.state {
+            State::Running {
+                since,
+                from_confirmed_end: true,
+                ..
+            } => Some(Instant::now() - since),
+            _ => None,
+        };
         self.settle();
         self.position = match direction {
             Direction::Opening => 255,
             Direction::Closing => 0,
         };
+        self.at_confirmed_end = true;
+        whole_travel
     }
 
     /// Brings `position` up to date with whatever relay has been energized
@@ -172,6 +284,7 @@ impl<P: OutputPin<Error = Infallible>> Motor<P> {
         }
         let now = Instant::now();
         self.position = self.estimated_position(now);
+        self.at_confirmed_end = false;
 
         let Ok(()) = self.open_pin.set_low();
         let Ok(()) = self.close_pin.set_low();
@@ -180,6 +293,8 @@ impl<P: OutputPin<Error = Infallible>> Motor<P> {
     }
 
     pub(crate) fn start(&mut self, direction: Direction) {
+        // From idle this changes nothing; a running motor is settled first,
+        // which also means it's no longer at a confirmed end.
         self.settle();
         // Release the opposite relay before energizing this one.
         let Ok(()) = match direction {
@@ -192,7 +307,15 @@ impl<P: OutputPin<Error = Infallible>> Motor<P> {
                 .set_low()
                 .and_then(|()| self.close_pin.set_high()),
         };
-        self.state = State::Running(direction, Instant::now());
+        let opposite_end = match direction {
+            Direction::Opening => 0,
+            Direction::Closing => 255,
+        };
+        self.state = State::Running {
+            direction,
+            since: Instant::now(),
+            from_confirmed_end: self.at_confirmed_end && self.position == opposite_end,
+        };
     }
 
     pub(crate) fn stop(&mut self) {

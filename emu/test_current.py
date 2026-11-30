@@ -7,6 +7,8 @@ The decisions themselves are unit-tested in gate-core (gate/current_tests.rs
 uses the same model); these tests show the hardware path delivers them.
 """
 
+import re
+
 from gate_emu import (
     A_CLOSE, A_OPEN, B_CLOSE, B_OPEN, CLAMP_A, CLAMP_B, LEAF_DELAY_MS, OVERRUN_MS,
     PUSH_BUTTON, RUN_MS, GateTestCase, LeafModel, MotorWorld,
@@ -82,6 +84,48 @@ class TestCurrent(GateTestCase):
         emu.run(LEAF_DELAY_MS + RUN_MS + OVERRUN_MS + 1000)
         self.assertNear(emu.off_at(A_OPEN, t0), t0 + RUN_MS + OVERRUN_MS)
         self.assertNear(emu.off_at(B_OPEN, t0), t0 + LEAF_DELAY_MS + RUN_MS + OVERRUN_MS)
+
+    def test_learned_travel_times_survive_a_reset(self):
+        emu = self.emu
+        # Configured: 15 s each. Real: A 12 s, B 13 s.
+        world = MotorWorld(
+            emu,
+            LeafModel(A_OPEN, A_CLOSE, CLAMP_A, 12_000),
+            LeafModel(B_OPEN, B_CLOSE, CLAMP_B, 13_000),
+        )
+
+        def learned():
+            return {
+                (m[1], m[2]): int(m[3])
+                for line in emu.log()
+                if (m := re.search(r"Leaf (A|B) (Opening|Closing): travel time (\d+) ms", line))
+            }
+
+        # Open (confirms the open end), close and open again: whole travels.
+        for _ in range(3):
+            self.press_and_get_start(PUSH_BUTTON)
+            emu.run(LEAF_DELAY_MS + 13_000 + 1500)
+            self.assertEqual(emu.relays_on(), [])
+        times = learned()
+        self.assertEqual(set(times), {("A", "Opening"), ("B", "Opening"), ("A", "Closing"), ("B", "Closing")})
+        for (leaf, _), ms in times.items():
+            real = 12_000 if leaf == "A" else 13_000
+            # A trip lands about one 100 ms window after the stall, which the
+            # firmware takes off: right to within about -60..+40 ms.
+            self.assertTrue(abs(ms - real) <= 100, f"{leaf}: learned {ms} ms for {real} ms")
+
+        # After a reset the learned times come back from flash. Make both
+        # clamps untrustworthy, so the leaves run on time alone - the
+        # learned time, not the configured 15 s.
+        emu.reset()
+        emu.boot()
+        for leaf in world.leaves:
+            leaf.idle_a = 1.0
+        emu.run(3000)
+        t0 = self.press_and_get_start(PUSH_BUTTON)  # open -> close
+        emu.run(LEAF_DELAY_MS + 15_000 + OVERRUN_MS + 1000)
+        self.assertNear(emu.off_at(B_CLOSE, t0), t0 + times[("B", "Closing")] + OVERRUN_MS, slack=10)
+        self.assertNear(emu.off_at(A_CLOSE, t0), t0 + LEAF_DELAY_MS + times[("A", "Closing")] + OVERRUN_MS, slack=10)
 
 
 if __name__ == "__main__":

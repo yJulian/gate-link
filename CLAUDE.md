@@ -194,7 +194,18 @@ task that persists each settled `Snapshot` to flash.
   flag set, then `Gate::run` backs off once with `drive(opposite,
   Some(obstacle_reverse))`, where a leaf skips its initial delay if the
   other one doesn't move). `SensorCheck` distrusts a clamp that reads
-  current with its motor off; that leaf then runs on time alone. Gate
+  current with its motor off; that leaf then runs on time alone.
+  Travel times are learned per leaf and direction (`Motor::learn`,
+  `Gate::travel_times`). Only a whole travel counts: one that started at
+  an end the current confirmed (`at_confirmed_end`, cleared by any other
+  stop) and ended at the other, minus `hold + rms_window`, within
+  60–140 % of the configured time, averaged in by a quarter. Learned times
+  replace the configured ones everywhere (estimate, run time, end zone).
+  Until a direction is learned, `uncalibrated_end_zone_percent` applies.
+  A leaf whose time is up while samples still arrive looks
+  `end_search_percent` longer. The firmware keeps them in their own flash
+  record (`LearnedTravelTimes`, key 3), so `GateState`'s format is
+  unchanged. Gate
   scenarios with a physical leaf model are in
   `gate-core/src/gate/current_tests.rs`.
 - `set_barrier_bypass` (MQTT switch, or a press on the IN7 input) arms a

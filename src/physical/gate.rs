@@ -6,7 +6,7 @@
 //! unit-tested.
 
 use app_core::mqtt::{Command, current_messages, state_messages};
-use app_core::storage::GateState;
+use app_core::storage::{GateState, LearnedTravelTimes};
 use esp_hal::gpio::Output;
 use gate_core::{Controls, Gate, Leaf, LeafTiming, Motor, Snapshot};
 use log::warn;
@@ -127,7 +127,8 @@ fn to_gate_state(snapshot: Snapshot) -> GateState {
 
 /// Runs the gate forever, persisting position/wind lock to flash after every
 /// command whenever they changed - so a power loss never loses track of where
-/// the gate was or whether the wind lock was engaged.
+/// the gate was or whether the wind lock was engaged - and likewise the
+/// travel times learned from the motor current.
 #[embassy_executor::task]
 pub async fn task(
     leaf_a: MotorSettings,
@@ -144,18 +145,28 @@ pub async fn task(
     );
     if let Some(limits) = CURRENT_LIMITS {
         gate = gate.with_current_monitoring(limits);
+        if let Some(times) = storage::load_travel_times(&mut *flash.lock().await).await {
+            gate = gate.with_travel_times(times.into());
+        }
     }
     // What's in flash right now, so unchanged state isn't rewritten.
     let mut saved = to_gate_state(gate.snapshot());
+    let mut saved_times = LearnedTravelTimes::from(gate.travel_times());
 
     loop {
         let state = to_gate_state(gate.step().await);
-        if state == saved {
-            continue;
+        if state != saved {
+            match storage::save_gate_state(&mut *flash.lock().await, &state).await {
+                Ok(()) => saved = state,
+                Err(err) => warn!("Failed to persist gate state: {err:?}"),
+            }
         }
-        match storage::save_gate_state(&mut *flash.lock().await, &state).await {
-            Ok(()) => saved = state,
-            Err(err) => warn!("Failed to persist gate state: {err:?}"),
+        let times = LearnedTravelTimes::from(gate.travel_times());
+        if times != saved_times {
+            match storage::save_travel_times(&mut *flash.lock().await, &times).await {
+                Ok(()) => saved_times = times,
+                Err(err) => warn!("Failed to persist learned travel times: {err:?}"),
+            }
         }
     }
 }

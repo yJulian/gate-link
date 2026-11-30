@@ -24,7 +24,10 @@ const LIMITS: CurrentLimits = CurrentLimits {
     min_trip_ma: 400,
     max_ma: 4000,
     hold: Duration::from_millis(400),
+    rms_window: Duration::from_millis(100),
     end_zone_percent: 20,
+    uncalibrated_end_zone_percent: 40,
+    end_search_percent: 25,
     obstacle_reverse: Duration::from_secs(2),
     idle_max_ma: 150,
     idle_fault_after: Duration::from_secs(2),
@@ -497,4 +500,223 @@ fn asymmetric_leaves_each_stop_at_their_own_end_stop() {
     );
     assert_eq!(settled, snapshot(CLOSED, CLOSED, false));
     assert!(!controls.obstacle());
+}
+
+fn ms(duration: Option<Duration>) -> Option<u64> {
+    duration.map(|d| d.as_millis())
+}
+
+#[test]
+fn leaf_much_faster_than_configured_is_not_taken_for_an_obstacle() {
+    let clock = sim::reset_clock();
+    let log = PinLog::new();
+    let controls = Controls::new();
+    let mut gate = asymmetric_gate(&controls, &log, CLOSED);
+    // B is configured for 18 s but really opens in 13 s: it hits its end
+    // stop at 72 % of the configured travel - outside the narrow end zone,
+    // inside the wide one used until its travel time is learned.
+    let world = World::new(
+        LeafModel::directional(Leaf::A, 12_000, 14_000, false),
+        LeafModel::directional(Leaf::B, 13_000, 16_000, false),
+    );
+
+    controls.open();
+    let settled = clock.run_until_ready(step_with(&mut gate, &world, &controls, &log), LIMIT);
+    assert_eq!(
+        log.take(),
+        [
+            on(0, A_OPEN),
+            on(3000, B_OPEN),
+            off(12_400, A_OPEN),
+            off(16_400, B_OPEN)
+        ]
+    );
+    assert_eq!(settled, snapshot(OPEN, OPEN, false));
+    assert!(!controls.obstacle());
+}
+
+#[test]
+fn travel_times_are_learned_from_whole_travels_only() {
+    let clock = sim::reset_clock();
+    let log = PinLog::new();
+    let controls = Controls::new();
+    let mut gate = asymmetric_gate(&controls, &log, CLOSED);
+    let world = World::new(
+        LeafModel::directional(Leaf::A, 11_000, 15_000, false),
+        LeafModel::directional(Leaf::B, 13_000, 17_000, false),
+    );
+
+    // Boot position "closed" is only what flash said, not confirmed: this
+    // first opening confirms the open end but teaches nothing.
+    controls.open();
+    clock.run_until_ready(step_with(&mut gate, &world, &controls, &log), LIMIT);
+    assert_eq!(gate.travel_times(), TravelTimes::default());
+
+    // Closing from the confirmed open end to the closed one: whole travels.
+    controls.close();
+    clock.run_until_ready(step_with(&mut gate, &world, &controls, &log), LIMIT);
+    controls.open();
+    clock.run_until_ready(step_with(&mut gate, &world, &controls, &log), LIMIT);
+
+    // The model reports a stall at the very instant it begins; the
+    // firmware's windows show it about one window later, which the gate
+    // takes off: here that makes each time one window (100 ms) short.
+    let times = gate.travel_times();
+    assert_eq!(ms(times.a_open), Some(10_900));
+    assert_eq!(ms(times.a_close), Some(14_900));
+    assert_eq!(ms(times.b_open), Some(12_900));
+    assert_eq!(ms(times.b_close), Some(16_900));
+    assert!(!controls.obstacle());
+
+    // A movement stopped half way is no whole travel: nothing changes.
+    controls.close();
+    let mut step = Box::pin(step_with(&mut gate, &world, &controls, &log));
+    assert!(clock.run_for(&mut step, Duration::from_secs(6)).is_none());
+    controls.stop();
+    clock.run_until_ready(step, LIMIT);
+    controls.close();
+    clock.run_until_ready(step_with(&mut gate, &world, &controls, &log), LIMIT);
+    assert_eq!(gate.travel_times(), times);
+}
+
+#[test]
+fn learned_times_average_in_a_quarter_of_each_new_travel() {
+    let clock = sim::reset_clock();
+    let log = PinLog::new();
+    let controls = Controls::new();
+    let mut gate = asymmetric_gate(&controls, &log, CLOSED);
+    let world = World::new(
+        LeafModel::directional(Leaf::A, 12_000, 14_000, false),
+        LeafModel::directional(Leaf::B, 18_000, 16_000, false),
+    );
+    for _ in 0..3 {
+        controls.open();
+        clock.run_until_ready(step_with(&mut gate, &world, &controls, &log), LIMIT);
+        controls.close();
+        clock.run_until_ready(step_with(&mut gate, &world, &controls, &log), LIMIT);
+    }
+    // 100 ms short, see travel_times_are_learned_from_whole_travels_only.
+    assert_eq!(ms(gate.travel_times().a_open), Some(11_900));
+
+    // Winter: A suddenly needs 13.2 s to open. One run moves the learned
+    // time a quarter of the way.
+    world.leaves.borrow_mut()[0].open_ms = 13_200;
+    controls.open();
+    clock.run_until_ready(step_with(&mut gate, &world, &controls, &log), LIMIT);
+    assert_eq!(
+        ms(gate.travel_times().a_open),
+        Some(11_900 + (13_100 - 11_900) / 4)
+    );
+}
+
+#[test]
+fn leaf_slower_than_its_travel_time_keeps_looking_for_its_end_stop() {
+    let clock = sim::reset_clock();
+    let log = PinLog::new();
+    let controls = Controls::new();
+    let mut gate = asymmetric_gate(&controls, &log, CLOSED);
+    // A is configured for 12 s (+1 s overrun) but really needs 14 s.
+    let world = World::new(
+        LeafModel::directional(Leaf::A, 14_000, 14_000, false),
+        LeafModel::directional(Leaf::B, 18_000, 16_000, false),
+    );
+
+    controls.open();
+    let settled = clock.run_until_ready(step_with(&mut gate, &world, &controls, &log), LIMIT);
+    // At 13 s its time is up; with the current watched it looks up to 3 s
+    // (25 % of 12 s) longer, and finds the end stop at 14 s.
+    assert_eq!(
+        log.take(),
+        [
+            on(0, A_OPEN),
+            on(3000, B_OPEN),
+            off(14_400, A_OPEN),
+            off(21_400, B_OPEN)
+        ]
+    );
+    assert_eq!(settled, snapshot(OPEN, OPEN, false));
+}
+
+#[test]
+fn without_samples_a_leaf_does_not_look_longer() {
+    let clock = sim::reset_clock();
+    let log = PinLog::new();
+    let controls = Controls::new();
+    let mut gate = asymmetric_gate(&controls, &log, CLOSED);
+
+    controls.open();
+    clock.run_until_ready(gate.step(), LIMIT);
+    // No clamp, no samples: on time alone, exactly as configured.
+    assert_eq!(
+        log.take(),
+        [
+            on(0, A_OPEN),
+            on(3000, B_OPEN),
+            off(13_000, A_OPEN),
+            off(22_000, B_OPEN)
+        ]
+    );
+}
+
+#[test]
+fn restored_travel_times_are_used_and_implausible_ones_dropped() {
+    let clock = sim::reset_clock();
+    let log = PinLog::new();
+    let controls = Controls::new();
+    let mut gate = asymmetric_gate(&controls, &log, CLOSED).with_travel_times(TravelTimes {
+        a_open: Some(Duration::from_secs(4)), // a third of 12 s: dropped
+        a_close: None,
+        b_open: Some(Duration::from_secs(13)), // configured 18 s: plausible
+        b_close: None,
+    });
+    assert_eq!(ms(gate.travel_times().a_open), None);
+    assert_eq!(ms(gate.travel_times().b_open), Some(13_000));
+
+    controls.open();
+    clock.run_until_ready(gate.step(), LIMIT);
+    // B runs 13 s + 1 s overrun instead of 18 s + 1 s.
+    assert_eq!(
+        log.take(),
+        [
+            on(0, A_OPEN),
+            on(3000, B_OPEN),
+            off(13_000, A_OPEN),
+            off(17_000, B_OPEN)
+        ]
+    );
+}
+
+#[test]
+fn a_clamp_that_sees_no_running_motor_does_not_make_a_leaf_look_longer() {
+    let clock = sim::reset_clock();
+    let log = PinLog::new();
+    let controls = Controls::new();
+    let mut gate = asymmetric_gate(&controls, &log, CLOSED);
+
+    // Samples arrive, but read 0 mA while the motors run: no clamp fitted
+    // (a pin without signal reads flat). Nothing to go by - run on time.
+    let flat = async {
+        loop {
+            Timer::after(SAMPLE_PERIOD).await;
+            controls.current_sample(Leaf::A, 0);
+            controls.current_sample(Leaf::B, 0);
+        }
+    };
+    controls.open();
+    let step = async {
+        match select(flat, gate.step()).await {
+            Either::First(never) => never,
+            Either::Second(snapshot) => snapshot,
+        }
+    };
+    clock.run_until_ready(step, LIMIT);
+    assert_eq!(
+        log.take(),
+        [
+            on(0, A_OPEN),
+            on(3000, B_OPEN),
+            off(13_000, A_OPEN),
+            off(22_000, B_OPEN)
+        ]
+    );
 }

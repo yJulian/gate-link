@@ -109,10 +109,24 @@ pub struct CurrentLimits {
     pub max_ma: u16,
     /// How long the current has to stay above the threshold to trip.
     pub hold: Duration,
+    /// The time one RMS sample covers (the firmware's window). A trip lags
+    /// the stall by `hold` plus about this - which learning a travel time
+    /// allows for.
+    pub rms_window: Duration,
     /// A trip within this last part of the travel (in percent of the full
     /// travel, by the time-based estimate) is the end stop; anywhere before
-    /// it, an obstacle.
+    /// it, an obstacle. Once the leaf's real travel time for the direction
+    /// is learned, the estimate is good and this can be narrow ...
     pub end_zone_percent: u8,
+    /// ... before that, the configured time may be off: this wider zone
+    /// keeps a leaf faster than configured from taking its own end stop for
+    /// an obstacle.
+    pub uncalibrated_end_zone_percent: u8,
+    /// A leaf whose run time is up without its end stop showing in the
+    /// current (slower than its travel time) keeps looking for it this much
+    /// longer (percent of the travel time) - only while its clamp shows the
+    /// motor running, so without a working clamp it stops on time as before.
+    pub end_search_percent: u8,
     /// After an obstacle, each leaf backs off for at most this long.
     pub obstacle_reverse: Duration,
     /// Self-check: a clamp reading more than this while its motor is off is
@@ -148,6 +162,8 @@ pub(crate) struct LeafGuard {
     run: Option<Run>,
     /// The latest sample's sequence number already looked at.
     seen_seq: u32,
+    /// When the last sample arrived during a run.
+    last_sample: Option<Instant>,
 }
 
 struct Run {
@@ -175,6 +191,7 @@ impl LeafGuard {
             learned: [None, None],
             run: None,
             seen_seq: 0,
+            last_sample: None,
         }
     }
 
@@ -213,6 +230,7 @@ impl LeafGuard {
         let Some(run) = self.run.as_mut() else {
             return false;
         };
+        self.last_sample = Some(now);
         if now - run.started < limits.inrush_blanking {
             return false;
         }
@@ -248,6 +266,21 @@ impl LeafGuard {
         });
         run.accepted = run.accepted.saturating_add(1);
         false
+    }
+
+    /// Whether the clamp is watching the running motor right now: samples
+    /// keep arriving, *and* they show the motor drawing current. A pin
+    /// without a clamp reads flat - samples, but nothing to go by.
+    pub(crate) fn monitored(&self, limits: &CurrentLimits, now: Instant) -> bool {
+        let arriving = self
+            .last_sample
+            .is_some_and(|at| now - at <= Duration::from_millis(500));
+        let sees_motor = self
+            .run
+            .as_ref()
+            .and_then(|run| run.baseline)
+            .is_some_and(|baseline| baseline / FIXED > limits.idle_max_ma as u32);
+        arriving && sees_motor
     }
 
     /// The running current learned for `direction`, in mA.
@@ -313,7 +346,10 @@ mod tests {
         min_trip_ma: 400,
         max_ma: 4000,
         hold: Duration::from_millis(400),
+        rms_window: Duration::from_millis(100),
         end_zone_percent: 20,
+        uncalibrated_end_zone_percent: 40,
+        end_search_percent: 25,
         obstacle_reverse: Duration::from_secs(2),
         idle_max_ma: 150,
         idle_fault_after: Duration::from_secs(2),

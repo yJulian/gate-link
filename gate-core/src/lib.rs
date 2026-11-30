@@ -22,6 +22,6 @@ mod sim;
 
 pub use current::{CurrentLimits, RmsWindow, SensorCheck};
 pub use debounce::Debouncer;
-pub use gate::{Controls, CoverState, Gate, GateCommand, Leaf, Snapshot};
+pub use gate::{Controls, CoverState, Gate, GateCommand, Leaf, Snapshot, TravelTimes};
 pub use motor::{Direction, LeafTiming, Motor};
 pub use warning_light::warning_light;
