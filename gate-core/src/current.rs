@@ -122,9 +122,15 @@ pub struct CurrentLimits {
     /// keeps a leaf faster than configured from taking its own end stop for
     /// an obstacle.
     pub uncalibrated_end_zone_percent: u8,
+    /// Every run that doesn't end at a current-confirmed end stop (a stop
+    /// command, a light barrier, an obstacle) leaves the estimate a little
+    /// less certain; the end zone widens by that much, up to this limit -
+    /// beyond it, a trip is still taken for an obstacle.
+    pub max_end_zone_percent: u8,
     /// A leaf whose run time is up without its end stop showing in the
     /// current (slower than its travel time) keeps looking for it this much
-    /// longer (percent of the travel time) - only while its clamp shows the
+    /// longer (percent of the travel time, plus however far its estimate
+    /// may have drifted) - only while its clamp shows the
     /// motor running, so without a working clamp it stops on time as before.
     pub end_search_percent: u8,
     /// After an obstacle, each leaf backs off for at most this long.
@@ -349,6 +355,7 @@ mod tests {
         rms_window: Duration::from_millis(100),
         end_zone_percent: 20,
         uncalibrated_end_zone_percent: 40,
+        max_end_zone_percent: 60,
         end_search_percent: 25,
         obstacle_reverse: Duration::from_secs(2),
         idle_max_ma: 150,

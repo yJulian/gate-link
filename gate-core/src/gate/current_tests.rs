@@ -11,7 +11,9 @@ use std::cell::RefCell;
 use embassy_futures::select::{Either, select};
 use embassy_time::{Duration, Instant, Timer};
 
-use super::tests::{A_CLOSE, A_OPEN, B_CLOSE, B_OPEN, CLOSED, LIMIT, OPEN, gate, snapshot};
+use super::tests::{
+    A_CLOSE, A_OPEN, B_CLOSE, B_OPEN, CLOSED, IMMEDIATELY, LIMIT, OPEN, gate, snapshot,
+};
 use super::*;
 use crate::current::CurrentLimits;
 use crate::motor::LeafTiming;
@@ -27,6 +29,7 @@ const LIMITS: CurrentLimits = CurrentLimits {
     rms_window: Duration::from_millis(100),
     end_zone_percent: 20,
     uncalibrated_end_zone_percent: 40,
+    max_end_zone_percent: 60,
     end_search_percent: 25,
     obstacle_reverse: Duration::from_secs(2),
     idle_max_ma: 150,
@@ -140,6 +143,12 @@ impl World {
         }
     }
 
+    /// Where `leaf` really is, on the gate's 0..255 scale.
+    fn real_position(&self, leaf: Leaf) -> u8 {
+        let model = &self.leaves.borrow()[leaf.index()];
+        ((model.position * 255 + model.travel() / 2) / model.travel()) as u8
+    }
+
     fn obstacle(&self, leaf: Leaf, from_ms: u64, direction: Option<Direction>) {
         self.leaves.borrow_mut()[leaf.index()].obstacle =
             Some((Instant::from_millis(from_ms), direction));
@@ -228,8 +237,8 @@ fn obstacle_while_closing_stops_both_and_backs_off_in_leaf_order() {
         [
             on(0, B_CLOSE),
             on(3000, A_CLOSE),
-            off(5400, A_CLOSE),
             off(5400, B_CLOSE),
+            off(5400, A_CLOSE),
             on(6400, A_OPEN), // after the reverse pause
             off(8400, A_OPEN),
             on(8400, B_OPEN),
@@ -719,4 +728,177 @@ fn a_clamp_that_sees_no_running_motor_does_not_make_a_leaf_look_longer() {
             off(22_000, B_OPEN)
         ]
     );
+}
+
+/// Runs one gate step for `ms`, then sends `interrupt` and lets the step
+/// settle right away.
+fn step_interrupted<P: OutputPin<Error = Infallible>>(
+    clock: &sim::Clock,
+    gate: &mut Gate<'_, P>,
+    world: &World,
+    controls: &Controls,
+    log: &PinLog,
+    ms: u64,
+    interrupt: fn(&Controls),
+) -> Snapshot {
+    let mut step = Box::pin(step_with(gate, world, controls, log));
+    assert!(
+        clock
+            .run_for(&mut step, Duration::from_millis(ms))
+            .is_none()
+    );
+    interrupt(controls);
+    clock.run_until_ready(step, IMMEDIATELY)
+}
+
+#[test]
+fn a_leaf_stopped_before_its_end_is_not_taken_for_being_there() {
+    let clock = sim::reset_clock();
+    let log = PinLog::new();
+    let controls = Controls::new();
+    let mut gate = gate(&controls, &log, OPEN, OPEN, false).with_current_monitoring(LIMITS);
+    // A really needs 17 s to close (not learned yet): when its 15 s are
+    // up, the estimate says closed, but it still has 2 s to go.
+    let world = World::new(
+        LeafModel::directional(Leaf::A, 15_000, 17_000, true),
+        LeafModel::new(Leaf::B, 15_000, true),
+    );
+
+    controls.close();
+    // A started at 3 s, its estimate ran out at 18 s; stopped at 19 s.
+    let stopped = step_interrupted(
+        &clock,
+        &mut gate,
+        &world,
+        &controls,
+        &log,
+        19_000,
+        Controls::stop,
+    );
+    assert_ne!(
+        stopped.leaf_a_position, CLOSED,
+        "only an assumption, never confirmed"
+    );
+    assert_eq!(controls.cover_state(), CoverState::Open);
+    log.take();
+
+    // So the next close still drives it, until the current finds the end.
+    controls.close();
+    let settled = clock.run_until_ready(step_with(&mut gate, &world, &controls, &log), LIMIT);
+    assert_eq!(settled, snapshot(CLOSED, CLOSED, false));
+    assert_eq!(world.leaves.borrow()[0].position, 0);
+    assert!(!controls.obstacle());
+}
+
+#[test]
+fn after_interruptions_the_end_stop_is_not_taken_for_an_obstacle() {
+    let clock = sim::reset_clock();
+    let log = PinLog::new();
+    let controls = Controls::new();
+    let mut gate = gate(&controls, &log, CLOSED, CLOSED, false).with_current_monitoring(LIMITS);
+    // A (configured 15 s both ways, nothing learned yet) really opens in
+    // 10 s and closes in 20 s: every interrupted run in either direction
+    // makes its estimate drift further from where it really is.
+    let world = World::new(
+        LeafModel::directional(Leaf::A, 10_000, 20_000, false),
+        LeafModel::new(Leaf::B, 15_000, false),
+    );
+
+    controls.open();
+    step_interrupted(
+        &clock,
+        &mut gate,
+        &world,
+        &controls,
+        &log,
+        5000,
+        Controls::stop,
+    );
+    controls.close();
+    step_interrupted(
+        &clock,
+        &mut gate,
+        &world,
+        &controls,
+        &log,
+        7000,
+        Controls::stop,
+    );
+    // Really 30 % open, but by the estimate (+5 s, -4 s of 15 s) only 7 %.
+    log.take();
+    let t0 = clock.now_ms();
+
+    controls.open();
+    let settled = clock.run_until_ready(step_with(&mut gate, &world, &controls, &log), LIMIT);
+    // A hits its end stop after 7 s, where the estimate still has 53 % to
+    // go - but that much is within what the estimate may be off by now.
+    assert!(!controls.obstacle());
+    assert_eq!(settled, snapshot(OPEN, OPEN, false));
+    // (It may start again 1 s after it stopped: the reverse pause.)
+    assert!(log.take().contains(&off(t0 + 1000 + 7400, A_OPEN)));
+}
+
+#[test]
+fn a_leaf_stopped_by_an_obstacle_is_placed_where_it_stalled() {
+    let clock = sim::reset_clock();
+    let log = PinLog::new();
+    let controls = Controls::new();
+    let mut gate = gate(&controls, &log, OPEN, OPEN, false).with_current_monitoring(LIMITS);
+    let world = World::new(
+        LeafModel::new(Leaf::A, 15_000, true),
+        LeafModel::new(Leaf::B, 15_000, true),
+    );
+    world.obstacle(Leaf::B, 5000, Some(Direction::Closing));
+
+    controls.close();
+    let settled = clock.run_until_ready(step_with(&mut gate, &world, &controls, &log), LIMIT);
+    // B stalled at 5 s, but the current only tripped at 5.4 s: its estimate
+    // doesn't count the time it pressed against the obstacle (it would be
+    // 8 off otherwise).
+    assert!(controls.obstacle());
+    assert_eq!(settled.leaf_b_position, world.real_position(Leaf::B));
+    // A wasn't stalled: it really moved for all of its 2.4 s, then 2 s back
+    // (each run's estimate rounds down, so it may be one off).
+    assert!(
+        settled
+            .leaf_a_position
+            .abs_diff(world.real_position(Leaf::A))
+            <= 1
+    );
+}
+
+#[test]
+fn after_an_interruption_a_slow_leaf_is_looked_for_as_far_as_it_may_be() {
+    let clock = sim::reset_clock();
+    let log = PinLog::new();
+    let controls = Controls::new();
+    let mut gate = gate(&controls, &log, OPEN, OPEN, false).with_current_monitoring(LIMITS);
+    // A really needs 20 s to close, not the configured 15 s (not learned).
+    let world = World::new(
+        LeafModel::directional(Leaf::A, 15_000, 20_000, true),
+        LeafModel::new(Leaf::B, 15_000, true),
+    );
+
+    controls.close();
+    // A closes from 3 s to 13 s: really half way, by the estimate 2/3.
+    step_interrupted(
+        &clock,
+        &mut gate,
+        &world,
+        &controls,
+        &log,
+        13_000,
+        Controls::stop,
+    );
+    log.take();
+    let t0 = clock.now_ms();
+
+    controls.close();
+    let settled = clock.run_until_ready(step_with(&mut gate, &world, &controls, &log), LIMIT);
+    // By the estimate 5 s + 1 s overrun to go, plus the usual 25 % (3.75 s):
+    // not enough for the 10 s it really needs. Its drift since the stop
+    // makes it look long enough to find the end stop.
+    assert!(log.take().contains(&off(t0 + 3000 + 10_400, A_CLOSE)));
+    assert_eq!(world.real_position(Leaf::A), CLOSED);
+    assert_eq!(settled, snapshot(CLOSED, CLOSED, false));
 }

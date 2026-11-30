@@ -60,6 +60,16 @@ fn dir_index(direction: Direction) -> usize {
 const LEARN_MIN_PERCENT: u64 = 60;
 const LEARN_MAX_PERCENT: u64 = 140;
 
+/// How far off the time-based estimate may be after a run, in percent of
+/// the distance it estimated, once the travel time in that direction is
+/// learned. Before, the real speed may be anything from 60 to 140 % of the
+/// configured one, and the estimate up to two thirds off (100/60 - 1).
+const CALIBRATED_DRIFT_PERCENT: u32 = 10;
+const UNCALIBRATED_DRIFT_PERCENT: u32 = (100 * 100 / LEARN_MIN_PERCENT - 100) as u32;
+/// Added for every run on top: the relay and the motor starting and
+/// stopping (about 1 % of the travel).
+const DRIFT_PER_RUN: u32 = 3;
+
 /// What became of a measured travel time.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Learned {
@@ -97,6 +107,10 @@ pub struct Motor<P> {
     /// The leaf stopped at an end the motor current confirmed (rather than
     /// one only reached by the time-based estimate).
     at_confirmed_end: bool,
+    /// How far `position` may be off from where the leaf really is (in
+    /// position units, 0..255): grows with every run that didn't end at a
+    /// current-confirmed end, back to 0 at the next one.
+    drift: u8,
 }
 
 impl<P: OutputPin<Error = Infallible>> Motor<P> {
@@ -121,6 +135,7 @@ impl<P: OutputPin<Error = Infallible>> Motor<P> {
             stopped_at: None,
             learned: [None, None],
             at_confirmed_end: false,
+            drift: 0,
         }
     }
 
@@ -243,15 +258,30 @@ impl<P: OutputPin<Error = Infallible>> Motor<P> {
         }
     }
 
-    /// Whether the leaf, running in `direction`, is within the last
-    /// `percent` of its travel by the estimate (or past it, in the overrun).
-    pub(crate) fn in_end_zone(&self, direction: Direction, percent: u8, now: Instant) -> bool {
+    /// Whether the leaf, running in `direction`, may be within the last
+    /// `percent` of its travel (or past it, in the overrun): by the
+    /// estimate, widened by how far that may have drifted since the last
+    /// confirmed end, up to at most `max_percent`.
+    pub(crate) fn in_end_zone(
+        &self,
+        direction: Direction,
+        percent: u8,
+        max_percent: u8,
+        now: Instant,
+    ) -> bool {
         let position = self.estimated_position(now) as u32;
         let remaining = match direction {
             Direction::Opening => 255 - position,
             Direction::Closing => position,
         };
-        remaining * 100 <= 255 * percent as u32
+        let zone = (255 * percent as u32 + 100 * self.drift as u32).min(255 * max_percent as u32);
+        remaining * 100 <= zone
+    }
+
+    /// How far the position estimate may be off by now, as run time in
+    /// `direction` - how much longer the leaf may need to reach its end.
+    pub(crate) fn drift_time(&self, direction: Direction) -> Duration {
+        self.full_duration(direction) * self.drift as u32 / 255
     }
 
     /// The leaf is at its end stop in `direction` (the motor current said
@@ -267,24 +297,52 @@ impl<P: OutputPin<Error = Infallible>> Motor<P> {
             } => Some(Instant::now() - since),
             _ => None,
         };
-        self.settle();
+        self.settle(Instant::now(), Stop::AtEnd);
         self.position = match direction {
             Direction::Opening => 255,
             Direction::Closing => 0,
         };
         self.at_confirmed_end = true;
+        self.drift = 0;
         whole_travel
     }
 
     /// Brings `position` up to date with whatever relay has been energized
-    /// since the last state change, and releases both relays.
-    fn settle(&mut self) {
-        if self.state == State::Idle {
+    /// since the last state change (up to `moved_until`), and releases both
+    /// relays now.
+    fn settle(&mut self, moved_until: Instant, stop: Stop) {
+        let State::Running {
+            direction, since, ..
+        } = self.state
+        else {
             return;
-        }
+        };
         let now = Instant::now();
-        self.position = self.estimated_position(now);
+        let before = self.position;
+        let mut position = self.estimated_position(moved_until.clamp(since, now));
+        let (end, short_of_end) = match direction {
+            Direction::Opening => (255, 254),
+            Direction::Closing => (0, 1),
+        };
+        if stop == Stop::Interrupted && position == end {
+            // Its time wasn't up and no current confirmed the end: only the
+            // estimate says it's there, and it may well not be. Keeping it
+            // just short of the end lets the next command in this
+            // direction still drive it (and look for the end stop).
+            position = short_of_end;
+        }
+        self.position = position;
         self.at_confirmed_end = false;
+        if stop != Stop::AtEnd {
+            let rate = if self.is_calibrated(direction) {
+                CALIBRATED_DRIFT_PERCENT
+            } else {
+                UNCALIBRATED_DRIFT_PERCENT
+            };
+            let moved = position.abs_diff(before) as u32;
+            let drift = self.drift as u32 + moved * rate / 100 + DRIFT_PER_RUN;
+            self.drift = drift.min(255) as u8;
+        }
 
         let Ok(()) = self.open_pin.set_low();
         let Ok(()) = self.close_pin.set_low();
@@ -295,7 +353,7 @@ impl<P: OutputPin<Error = Infallible>> Motor<P> {
     pub(crate) fn start(&mut self, direction: Direction) {
         // From idle this changes nothing; a running motor is settled first,
         // which also means it's no longer at a confirmed end.
-        self.settle();
+        self.settle(Instant::now(), Stop::Interrupted);
         // Release the opposite relay before energizing this one.
         let Ok(()) = match direction {
             Direction::Opening => self
@@ -318,9 +376,37 @@ impl<P: OutputPin<Error = Infallible>> Motor<P> {
         };
     }
 
+    /// Stops the leaf before its time was up (a command, a light barrier,
+    /// the other leaf's obstacle): wherever the estimate says it got to,
+    /// but never at the end it was heading for.
     pub(crate) fn stop(&mut self) {
-        self.settle();
+        self.settle(Instant::now(), Stop::Interrupted);
     }
+
+    /// Stops the leaf because its run time is up: by time alone it has
+    /// reached the end (that's what the overrun is for).
+    pub(crate) fn finish(&mut self) {
+        self.settle(Instant::now(), Stop::TimeUp);
+    }
+
+    /// Stops the leaf at an obstacle the motor current showed `lag` after
+    /// the leaf stalled: it stopped moving back then, not now.
+    pub(crate) fn stalled(&mut self, lag: Duration) {
+        let now = Instant::now();
+        let since = now.checked_sub(lag).unwrap_or(now);
+        self.settle(since, Stop::Interrupted);
+    }
+}
+
+/// Why a running leaf stops, for [`Motor::settle`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// Before its run time was up.
+    Interrupted,
+    /// Its run time is up: by time, it's at the end.
+    TimeUp,
+    /// The motor current confirmed the end stop.
+    AtEnd,
 }
 
 #[cfg(test)]
@@ -410,8 +496,84 @@ mod tests {
         let mut m = motor(&log, 200);
         m.start(Direction::Opening);
         clock.advance(Duration::from_secs(30));
-        m.stop();
+        m.finish();
         assert_eq!(m.position(), 255);
+    }
+
+    #[test]
+    fn an_interrupted_run_never_ends_at_the_end_it_was_heading_for() {
+        let clock = sim::reset_clock();
+        let log = PinLog::new();
+        let mut m = motor(&log, 200);
+        m.start(Direction::Opening);
+        clock.advance(Duration::from_secs(30));
+        m.stop(); // the estimate says open, but the time wasn't up
+        assert_eq!(m.position(), 254);
+        assert!(m.run_time(Direction::Opening).is_some());
+
+        // The end it came from is a different matter: a leaf that barely
+        // moved off it is still there.
+        let mut m = motor(&log, 0);
+        m.start(Direction::Opening);
+        m.stop();
+        assert_eq!(m.position(), 0);
+    }
+
+    #[test]
+    fn drift_grows_with_every_unconfirmed_run_and_widens_the_end_zone() {
+        let clock = sim::reset_clock();
+        let log = PinLog::new();
+        let mut m = motor(&log, 0); // open 10 s, close 20 s, nothing learned
+        let in_zone =
+            |m: &Motor<MockPin>| m.in_end_zone(Direction::Opening, 20, 60, Instant::now());
+
+        m.start(Direction::Opening);
+        clock.advance(secs(3)); // 76 by the estimate: 30 %
+        m.stop();
+        // Unlearned, it may be off by two thirds of that, plus 3 per run.
+        assert_eq!(m.drift as u32, 76 * 66 / 100 + 3);
+        assert_eq!(m.drift_time(Direction::Opening), secs(10) * 53 / 255);
+
+        m.start(Direction::Opening);
+        clock.advance(Duration::from_millis(3500)); // 165 by the estimate
+        // 20 % (51) + 53 = 104 from the end: 90 to go is in the zone.
+        assert!(in_zone(&m));
+        m.stop();
+
+        // Never more than 60 %, however uncertain.
+        for _ in 0..10 {
+            m.start(Direction::Closing);
+            clock.advance(secs(1));
+            m.start(Direction::Opening);
+            clock.advance(Duration::from_millis(500));
+        }
+        m.stop();
+        assert_eq!(m.drift, 255);
+        m.start(Direction::Closing);
+        clock.advance(secs(20));
+        m.finish();
+        m.start(Direction::Opening);
+        clock.advance(secs(3)); // 30 %: 70 % to go
+        assert!(!in_zone(&m));
+        clock.advance(Duration::from_millis(1100)); // 59 % to go
+        assert!(in_zone(&m));
+
+        // The current confirming an end clears it.
+        m.reached_end(Direction::Opening);
+        assert_eq!(m.drift, 0);
+    }
+
+    #[test]
+    fn a_stall_is_placed_where_the_leaf_stopped_moving() {
+        let clock = sim::reset_clock();
+        let log = PinLog::new();
+        let mut m = motor(&log, 0);
+        m.start(Direction::Opening);
+        clock.advance(Duration::from_millis(5500));
+        m.stalled(Duration::from_millis(500)); // it stopped at 5 s
+        assert_eq!(m.position(), 127);
+        assert!(!log.any_high());
+        assert_eq!(m.ready_at(), Instant::now() + Duration::from_millis(500));
     }
 
     #[test]
@@ -436,9 +598,9 @@ mod tests {
 
         m.start(Direction::Opening);
         clock.advance(Duration::from_secs(7)); // 70 % of the 10 s open time
-        assert!(!m.in_end_zone(Direction::Opening, 20, Instant::now()));
+        assert!(!m.in_end_zone(Direction::Opening, 20, 60, Instant::now()));
         clock.advance(Duration::from_secs(1)); // 80 %
-        assert!(m.in_end_zone(Direction::Opening, 20, Instant::now()));
+        assert!(m.in_end_zone(Direction::Opening, 20, 60, Instant::now()));
         assert_eq!(m.estimated_position(Instant::now()), 204);
 
         // The real leaf was a bit faster: the end stop says it's open.
@@ -577,7 +739,7 @@ mod tests {
         // ends at an unconfirmed end, so the next opening doesn't count.
         m.start(Direction::Closing);
         clock.advance(secs(21));
-        m.stop();
+        m.finish();
         assert_eq!(m.position(), 0);
         m.start(Direction::Opening);
         clock.advance(secs(9));

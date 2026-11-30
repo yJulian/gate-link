@@ -69,6 +69,7 @@ pub const CURRENT_LIMITS: Option<CurrentLimits> = Some(CurrentLimits {
     rms_window: CURRENT_RMS_WINDOW,
     end_zone_percent: 20,
     uncalibrated_end_zone_percent: 40,
+    max_end_zone_percent: 60,
     end_search_percent: 25,
     obstacle_reverse: Duration::from_secs(2),
     idle_max_ma: 150,

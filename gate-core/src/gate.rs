@@ -595,7 +595,7 @@ impl<'c, P: OutputPin<Error = Infallible>> Gate<'c, P> {
                     } else {
                         limits.uncalibrated_end_zone_percent
                     };
-                    if motor.in_end_zone(direction, end_zone, now) {
+                    if motor.in_end_zone(direction, end_zone, limits.max_end_zone_percent, now) {
                         info!("Leaf {leaf:?} reached its end stop ({ma} mA)");
                         if let Some(ran) = motor.reached_end(direction) {
                             // The current trips `hold` after the first window
@@ -622,6 +622,11 @@ impl<'c, P: OutputPin<Error = Infallible>> Gate<'c, P> {
                         *phase = Phase::Done;
                     } else {
                         warn!("Obstacle at leaf {leaf:?}: motor current {ma} mA");
+                        // It stalled about as long ago as an end stop takes
+                        // to show (see above), and hasn't moved since.
+                        motor.stalled(limits.hold + limits.rms_window);
+                        controls.set_energized(leaf, false);
+                        *phase = Phase::Done;
                         obstacle = true;
                     }
                 }
@@ -661,8 +666,10 @@ impl<'c, P: OutputPin<Error = Infallible>> Gate<'c, P> {
                 {
                     // Time's up, but the current is watched and showed no
                     // end stop yet: the leaf is slower than its travel time.
-                    let search =
-                        motor.travel_time(direction) * limits.end_search_percent as u32 / 100;
+                    // As far again as its estimate may have drifted.
+                    let search = motor.travel_time(direction) * limits.end_search_percent as u32
+                        / 100
+                        + motor.drift_time(direction);
                     info!(
                         "Leaf {leaf:?}: no end stop yet, looking {} ms longer",
                         search.as_millis()
@@ -672,7 +679,7 @@ impl<'c, P: OutputPin<Error = Infallible>> Gate<'c, P> {
                 if let Phase::Running(stop_at, _) = *phase
                     && now >= stop_at
                 {
-                    motor.stop();
+                    motor.finish();
                     guard.stop();
                     controls.set_energized(leaf, false);
                     *phase = Phase::Done;

@@ -207,7 +207,15 @@ task that persists each settled `Snapshot` to flash.
   replace the configured ones everywhere (estimate, run time, end zone).
   Until a direction is learned, `uncalibrated_end_zone_percent` applies.
   A leaf whose time is up while samples still arrive looks
-  `end_search_percent` longer. The firmware keeps them in their own flash
+  `end_search_percent` longer. Interruptions: `Motor::stop` (a command,
+  barrier, the other leaf's obstacle) never leaves a leaf at the end it
+  was heading for (254/1, so the next command still drives it there) —
+  only `finish` (run time up) or `reached_end` (current) set an end; an
+  obstacle leaf is placed where it stalled (`stalled(hold + rms_window)`).
+  Every run not ending at a confirmed end adds to the leaf's `drift`
+  (10 % of the estimated distance, ⅔ before learning, +3 per run); the end
+  zone widens by it (capped at `max_end_zone_percent`) and the end search
+  by its time, until the next confirmed end resets it. The firmware keeps them in their own flash
   record (`LearnedTravelTimes`, key 3), so `GateState`'s format is
   unchanged. Gate
   scenarios with a physical leaf model are in
