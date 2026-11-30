@@ -85,6 +85,27 @@ class TestCurrent(GateTestCase):
         self.assertNear(emu.off_at(A_OPEN, t0), t0 + RUN_MS + OVERRUN_MS)
         self.assertNear(emu.off_at(B_OPEN, t0), t0 + LEAF_DELAY_MS + RUN_MS + OVERRUN_MS)
 
+    def test_faster_and_slower_leaves_than_configured_find_their_end_stops(self):
+        emu = self.emu
+        # Configured: 15 s each. A really takes 10 s: it hits its end stop
+        # at 67 % of the configured travel - only the wide end zone, used
+        # until a time is learned, makes that the end stop. B takes 17 s,
+        # past its 15 s + 1 s: it keeps looking while its clamp shows it
+        # running.
+        MotorWorld(
+            emu,
+            LeafModel(A_OPEN, A_CLOSE, CLAMP_A, 10_000),
+            LeafModel(B_OPEN, B_CLOSE, CLAMP_B, 17_000),
+        )
+        t0 = self.press_and_get_start(PUSH_BUTTON)
+        emu.run(LEAF_DELAY_MS + 17_000 + 5000)
+
+        self.assertTripped(emu.off_at(A_OPEN, t0), t0 + 10_000)
+        self.assertTripped(emu.off_at(B_OPEN, t0), t0 + LEAF_DELAY_MS + 17_000)
+        self.assertFalse(any("Obstacle" in line for line in emu.log()), "end stop taken for an obstacle")
+        self.assertTrue(any("Leaf B: no end stop yet, looking" in line for line in emu.log()))
+        self.assertEqual(emu.relays_on(), [])
+
     def test_learned_travel_times_survive_a_reset(self):
         emu = self.emu
         # Configured: 15 s each. Real: A 12 s, B 13 s.

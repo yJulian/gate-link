@@ -448,6 +448,142 @@ mod tests {
         assert_eq!(m.ready_at(), Instant::now() + Duration::from_millis(500));
     }
 
+    fn secs(s: u64) -> Duration {
+        Duration::from_secs(s)
+    }
+
+    #[test]
+    fn learning_accepts_only_60_to_140_percent_of_the_configured_time() {
+        let _clock = sim::reset_clock();
+        let log = PinLog::new();
+        let mut m = motor(&log, 0); // open 10 s, close 20 s
+
+        assert_eq!(
+            m.learn(Direction::Opening, Duration::from_millis(5999)),
+            Learned::Implausible
+        );
+        assert_eq!(
+            m.learn(Direction::Opening, Duration::from_millis(14_001)),
+            Learned::Implausible
+        );
+        assert!(!m.is_calibrated(Direction::Opening));
+
+        // Both bounds included, and per direction: 12 s would be too short
+        // for the 20 s close.
+        assert_eq!(
+            m.learn(Direction::Opening, secs(6)),
+            Learned::First(secs(6))
+        );
+        let mut m = motor(&log, 0);
+        assert_eq!(
+            m.learn(Direction::Opening, secs(14)),
+            Learned::First(secs(14))
+        );
+        assert_eq!(m.learn(Direction::Closing, secs(11)), Learned::Implausible);
+        assert_eq!(
+            m.learn(Direction::Closing, secs(12)),
+            Learned::First(secs(12))
+        );
+        assert_eq!(m.learned_duration(Direction::Opening), Some(secs(14)));
+        assert_eq!(m.learned_duration(Direction::Closing), Some(secs(12)));
+    }
+
+    #[test]
+    fn learning_averages_in_a_quarter_and_ignores_outliers() {
+        let _clock = sim::reset_clock();
+        let log = PinLog::new();
+        let mut m = motor(&log, 0);
+        m.learn(Direction::Opening, secs(8));
+        assert_eq!(
+            m.learn(Direction::Opening, secs(12)),
+            Learned::Updated(Duration::from_millis(9000))
+        );
+        assert_eq!(
+            m.learn(Direction::Opening, secs(7)),
+            Learned::Updated(Duration::from_millis(8500))
+        );
+        // An outlier (an obstacle taken for the end stop) doesn't move it.
+        assert_eq!(m.learn(Direction::Opening, secs(3)), Learned::Implausible);
+        assert_eq!(
+            m.learned_duration(Direction::Opening),
+            Some(Duration::from_millis(8500))
+        );
+    }
+
+    #[test]
+    fn learned_time_replaces_the_configured_one() {
+        let clock = sim::reset_clock();
+        let log = PinLog::new();
+        let mut m = motor(&log, 0);
+        m.learn(Direction::Opening, secs(8));
+        // Run time: 8 s + 1 s overrun, not 10 s + 1 s.
+        assert_eq!(m.run_time(Direction::Opening), Some(secs(9)));
+        // Estimate: 4 s is half of the learned 8 s.
+        m.start(Direction::Opening);
+        clock.advance(secs(4));
+        assert_eq!(m.estimated_position(Instant::now()), 127);
+        // Closing still uses the configured 20 s.
+        m.stop();
+        assert_eq!(
+            m.run_time(Direction::Closing),
+            Some(Duration::from_millis(20_000 * 127 / 255 + 1000))
+        );
+    }
+
+    #[test]
+    fn restoring_drops_a_time_implausible_for_the_configuration() {
+        let _clock = sim::reset_clock();
+        let log = PinLog::new();
+        let mut m = motor(&log, 0);
+        m.restore_learned_duration(Direction::Opening, secs(30));
+        m.restore_learned_duration(Direction::Closing, secs(18));
+        assert_eq!(m.learned_duration(Direction::Opening), None);
+        assert_eq!(m.learned_duration(Direction::Closing), Some(secs(18)));
+    }
+
+    #[test]
+    fn only_a_travel_between_two_confirmed_ends_measures_a_time() {
+        let clock = sim::reset_clock();
+        let log = PinLog::new();
+        // Position 0 from flash: not confirmed by any current.
+        let mut m = motor(&log, 0);
+        m.start(Direction::Opening);
+        clock.advance(secs(9));
+        assert_eq!(m.reached_end(Direction::Opening), None);
+
+        // Now at a confirmed open end: the next whole close counts.
+        m.start(Direction::Closing);
+        clock.advance(secs(19));
+        assert_eq!(m.reached_end(Direction::Closing), Some(secs(19)));
+    }
+
+    #[test]
+    fn a_stop_by_time_or_a_reversal_loses_the_confirmed_end() {
+        let clock = sim::reset_clock();
+        let log = PinLog::new();
+        let mut m = motor(&log, 0);
+        m.start(Direction::Opening);
+        clock.advance(secs(9));
+        m.reached_end(Direction::Opening); // confirmed open
+
+        // Closing, then reversed mid-way: no longer from a confirmed end.
+        m.start(Direction::Closing);
+        clock.advance(secs(2));
+        m.start(Direction::Opening);
+        clock.advance(secs(1));
+        assert_eq!(m.reached_end(Direction::Opening), None);
+
+        // Confirmed open again; closing stopped by time (not by current)
+        // ends at an unconfirmed end, so the next opening doesn't count.
+        m.start(Direction::Closing);
+        clock.advance(secs(21));
+        m.stop();
+        assert_eq!(m.position(), 0);
+        m.start(Direction::Opening);
+        clock.advance(secs(9));
+        assert_eq!(m.reached_end(Direction::Opening), None);
+    }
+
     #[test]
     fn reverse_pause_starts_when_the_motor_stops() {
         let clock = sim::reset_clock();

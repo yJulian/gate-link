@@ -215,3 +215,81 @@ fn power_loss_while_saving_never_loses_or_corrupts_data() {
     }
     assert!(cut > 1000, "the run should write more than a few pages");
 }
+
+fn times(n: u32) -> LearnedTravelTimes {
+    LearnedTravelTimes {
+        a_open_ms: Some(10_000 + n),
+        a_close_ms: Some(11_000 + n),
+        b_open_ms: (n % 2 == 0).then_some(12_000 + n),
+        b_close_ms: Some(13_000 + n),
+    }
+}
+
+#[test]
+fn power_loss_while_saving_travel_times_never_loses_or_corrupts_data() {
+    // As the firmware does after a movement: the gate state, then - every
+    // few movements, when a travel was learned - the travel times. Cut the
+    // power after every possible number of written bytes, then reboot.
+    let mut cut = 0;
+    loop {
+        let mut flash = SmallFlash::new(WriteCountCheck::OnceOnly, None, true);
+        block_on(async {
+            let mut store = Store::new(&mut flash);
+            store.save_config(&config()).await.unwrap();
+            store.save_gate_state(&state(0)).await.unwrap();
+            store.save_travel_times(&times(0)).await.unwrap();
+        });
+
+        flash.bytes_until_shutoff = Some(cut);
+        let (mut saved_state, mut saved_times) = (0, 0);
+        // What was being written when the power went: either may survive.
+        let (mut writing_state, mut writing_times) = (0, 0);
+        let mut power_lost = false;
+        block_on(async {
+            let mut store = Store::new(&mut flash);
+            for n in 1..300 {
+                writing_state = n;
+                if store.save_gate_state(&state(n)).await.is_err() {
+                    power_lost = true;
+                    return;
+                }
+                saved_state = n;
+                if n % 3 == 0 {
+                    writing_times = n;
+                    if store.save_travel_times(&times(n)).await.is_err() {
+                        power_lost = true;
+                        return;
+                    }
+                    saved_times = n;
+                }
+            }
+        });
+        if !power_lost {
+            break;
+        }
+
+        flash.bytes_until_shutoff = None;
+        block_on(async {
+            let mut store = Store::new(&mut flash);
+            assert_eq!(
+                store.load_config().await.unwrap(),
+                Some(config()),
+                "config lost (cut after {cut} bytes)"
+            );
+            let gate_state = store.load_gate_state().await.unwrap();
+            assert!(
+                gate_state == Some(state(saved_state)) || gate_state == Some(state(writing_state)),
+                "cut after {cut} bytes: gate state {gate_state:?}, last saved {saved_state}"
+            );
+            let travel = store.load_travel_times().await.unwrap();
+            assert!(
+                travel == Some(times(saved_times)) || travel == Some(times(writing_times)),
+                "cut after {cut} bytes: travel times {travel:?}, last saved {saved_times}"
+            );
+            store.save_travel_times(&times(1000)).await.unwrap();
+            assert_eq!(store.load_travel_times().await.unwrap(), Some(times(1000)));
+        });
+        cut += 7;
+    }
+    assert!(cut > 1000, "the run should write more than a few pages");
+}
