@@ -14,6 +14,7 @@ use embassy_time::{Duration, Instant, Timer};
 use super::tests::{A_CLOSE, A_OPEN, B_CLOSE, B_OPEN, CLOSED, LIMIT, OPEN, gate, snapshot};
 use super::*;
 use crate::current::CurrentLimits;
+use crate::motor::LeafTiming;
 use crate::sim::{self, PinLog, off, on};
 
 const LIMITS: CurrentLimits = CurrentLimits {
@@ -40,10 +41,12 @@ struct LeafModel {
     leaf: Leaf,
     open_pin: &'static str,
     close_pin: &'static str,
-    /// Real travel time end to end.
-    full_ms: u64,
-    /// Real position: 0 = closed, `full_ms` = open.
-    position_ms: u64,
+    /// Real travel time end to end, opening and closing.
+    open_ms: u64,
+    close_ms: u64,
+    /// Real position: 0 = closed, `travel()` = open. The scale is
+    /// `open_ms * close_ms`, so a step of either speed is a whole number.
+    position: u64,
     /// Direction and since when the motor has been energized.
     running: Option<(Direction, Instant)>,
     /// From this instant on, something blocks the leaf moving in this
@@ -53,6 +56,11 @@ struct LeafModel {
 
 impl LeafModel {
     fn new(leaf: Leaf, full_ms: u64, open: bool) -> Self {
+        Self::directional(leaf, full_ms, full_ms, open)
+    }
+
+    /// A leaf that opens in `open_ms` and closes in `close_ms`.
+    fn directional(leaf: Leaf, open_ms: u64, close_ms: u64, open: bool) -> Self {
         let (open_pin, close_pin) = match leaf {
             Leaf::A => (A_OPEN, A_CLOSE),
             Leaf::B => (B_OPEN, B_CLOSE),
@@ -61,17 +69,22 @@ impl LeafModel {
             leaf,
             open_pin,
             close_pin,
-            full_ms,
-            position_ms: if open { full_ms } else { 0 },
+            open_ms,
+            close_ms,
+            position: if open { open_ms * close_ms } else { 0 },
             running: None,
             obstacle: None,
         }
     }
 
+    fn travel(&self) -> u64 {
+        self.open_ms * self.close_ms
+    }
+
     fn blocked(&self, direction: Direction, now: Instant) -> bool {
         let at_end = match direction {
-            Direction::Opening => self.position_ms >= self.full_ms,
-            Direction::Closing => self.position_ms == 0,
+            Direction::Opening => self.position >= self.travel(),
+            Direction::Closing => self.position == 0,
         };
         let obstacle = self
             .obstacle
@@ -94,9 +107,9 @@ impl LeafModel {
         if let Some(direction) = direction
             && !self.blocked(direction, now)
         {
-            self.position_ms = match direction {
-                Direction::Opening => (self.position_ms + step).min(self.full_ms),
-                Direction::Closing => self.position_ms.saturating_sub(step),
+            self.position = match direction {
+                Direction::Opening => (self.position + step * self.close_ms).min(self.travel()),
+                Direction::Closing => self.position.saturating_sub(step * self.open_ms),
             };
         }
         self.running = match (direction, self.running) {
@@ -402,4 +415,86 @@ fn obstacle_at_the_instant_the_other_leaf_is_due_never_starts_it() {
             off(6000, B_OPEN),
         ]
     );
+}
+
+/// Leaves of different length: A is short and quick, B long and slow, and
+/// each moves at a different speed opening and closing.
+const SHORT_A: LeafTiming = LeafTiming {
+    open_initial_delay: Duration::from_secs(0),
+    open_duration: Duration::from_secs(12),
+    close_initial_delay: Duration::from_secs(3),
+    close_duration: Duration::from_secs(14),
+};
+const LONG_B: LeafTiming = LeafTiming {
+    open_initial_delay: Duration::from_secs(3),
+    open_duration: Duration::from_secs(18),
+    close_initial_delay: Duration::from_secs(0),
+    close_duration: Duration::from_secs(16),
+};
+
+fn asymmetric_gate<'c>(
+    controls: &'c Controls,
+    log: &PinLog,
+    position: u8,
+) -> Gate<'c, crate::sim::MockPin> {
+    let a = Motor::new(
+        log.pin(A_OPEN),
+        log.pin(A_CLOSE),
+        SHORT_A,
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+        position,
+    );
+    let b = Motor::new(
+        log.pin(B_OPEN),
+        log.pin(B_CLOSE),
+        LONG_B,
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+        position,
+    );
+    Gate::new(controls, a, b, false, || {}).with_current_monitoring(LIMITS)
+}
+
+#[test]
+fn asymmetric_leaves_each_stop_at_their_own_end_stop() {
+    let clock = sim::reset_clock();
+    let log = PinLog::new();
+    let controls = Controls::new();
+    let mut gate = asymmetric_gate(&controls, &log, CLOSED);
+    let world = World::new(
+        LeafModel::directional(Leaf::A, 12_000, 14_000, false),
+        LeafModel::directional(Leaf::B, 18_000, 16_000, false),
+    );
+
+    controls.open();
+    let settled = clock.run_until_ready(step_with(&mut gate, &world, &controls, &log), LIMIT);
+    assert_eq!(
+        log.take(),
+        [
+            on(0, A_OPEN),
+            on(3000, B_OPEN),
+            off(12_400, A_OPEN),
+            off(21_400, B_OPEN)
+        ]
+    );
+    assert_eq!(settled, snapshot(OPEN, OPEN, false));
+
+    // Closing: B first, but only after its reverse pause (it stopped just
+    // now); A after its 3 s delay. B needs 16 s, A 14 s.
+    controls.close();
+    let settled = clock.run_until_ready(step_with(&mut gate, &world, &controls, &log), LIMIT);
+    let t = 21_400;
+    assert_eq!(
+        log.take(),
+        [
+            on(t + 1000, B_CLOSE),
+            on(t + 3000, A_CLOSE),
+            // Both at 38.8 s; A is looked at first.
+            off(t + 3000 + 14_400, A_CLOSE),
+            off(t + 1000 + 16_400, B_CLOSE),
+        ]
+    );
+    assert_eq!(settled, snapshot(CLOSED, CLOSED, false));
+    assert!(!controls.obstacle());
 }
