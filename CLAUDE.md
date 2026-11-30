@@ -29,7 +29,18 @@ cargo fmt --all -- --check         # CI also runs this
 cargo clippy --all-features --workspace -- -D warnings   # CI: warnings are hard errors
 cargo test-core                    # CI: host unit tests of the three crates above (alias, see below)
 cargo run                          # builds + flashes + monitors via espflash (see .cargo/config.toml runner)
+emu/run.sh                         # builds the real image and runs it in esp-emu (>= 1.3.0), see below
 ```
+
+`emu/` holds end-to-end tests of the *built firmware* in esp-emu (CI job
+`emulator-tests`): `emu/cosim.py` drives the input GPIOs and records every
+relay/lamp edge over esp-emu's co-simulation socket, in lockstep (it holds
+the emulated clock). `emu/test_gate.py` asserts pin mapping, debouncing,
+task wiring, relay interlocks and flash persistence across a chip reset;
+`emu/test_network.py` provisions through the firmware's soft AP and drives
+the gate over MQTT against a local mosquitto. Gate *behaviour* still gets
+its test in `gate-core`; add an emu test when the wiring in `main.rs`, the
+hardware path or the network path matters. See `emu/README.md`.
 
 `cargo test-core` is an alias in `.cargo/config.toml`: plain `cargo test`
 doesn't work because the default target is xtensa and the global `build-std`
@@ -51,8 +62,9 @@ The toolchain is pinned via `rust-toolchain.toml` to the `esp` channel
 (installed with [`espup`](https://github.com/esp-rs/espup)), and the target
 (`xtensa-esp32s3-none-elf`) plus `build-std` are set in `.cargo/config.toml` —
 `cargo build` with no `--target` already does the right thing. CI
-(`.github/workflows/rust_ci.yml`) runs build/fmt/clippy on `esp-rs/xtensa-toolchain`
-for every push to `main` and every PR.
+(`.github/workflows/rust_ci.yml`) runs build/fmt/clippy/test-core on
+`esp-rs/xtensa-toolchain`, plus the `emu/` tests in esp-emu, for every push
+to `main` and every PR.
 
 ## Architecture
 
