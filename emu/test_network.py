@@ -14,22 +14,15 @@ fresh broker (no retained messages from the test before).
 import os
 import shutil
 import tempfile
-import threading
 import time
 import unittest
-import urllib.parse
-import urllib.request
 
-from broker import FIRMWARE_BROKER_HOST, Broker
-from cosim import free_port
+from broker import Broker
+from provision import CONNECTED_LOG, EMU_SSID, provision
 from gate_emu import (
     A_CLOSE, A_OPEN, B_CLOSE, B_OPEN, BARRIER1, BOOT_BUTTON, CLAMP_A, CLAMP_B, IMAGE, LAMP,
-    LEAF_DELAY_MS, OVERRUN_MS, PUSH_BUTTON, RUN_MS, GateEmu, GateTestCase, LeafModel, MotorWorld,
+    LEAF_DELAY_MS, OVERRUN_MS, PUSH_BUTTON, RUN_MS, GateTestCase, LeafModel, MotorWorld,
 )
-
-# esp-emu's own soft AP (its defaults), which the firmware joins as a station.
-EMU_SSID = "myssid"
-EMU_PASSWORD = "mypassword"
 
 # app-core/src/mqtt.rs
 COVER_SET = "mqtt_gate/cover/set"
@@ -50,29 +43,6 @@ DISCOVERY = (
     "homeassistant/sensor/mqtt_gate_current_b/config",
 )
 
-CONNECTED_LOG = "Connected to MQTT broker"
-
-
-def http_in_background(url: str, data: bytes | None, out: dict) -> threading.Thread:
-    """GET/POST `url` from a thread, retrying while the emulator is still
-    joining the firmware's AP; the chip only runs while the caller grants
-    it time, so this must not block the test thread."""
-
-    def go():
-        for _ in range(200):
-            try:
-                with urllib.request.urlopen(url, data, timeout=2) as resp:
-                    out["status"], out["body"] = resp.status, resp.read().decode()
-                return
-            except OSError as err:
-                out["error"] = repr(err)
-                time.sleep(0.1)
-
-    t = threading.Thread(target=go, daemon=True)
-    t.start()
-    return t
-
-
 class TestNetwork(GateTestCase):
     @classmethod
     def setUpClass(cls):
@@ -85,7 +55,7 @@ class TestNetwork(GateTestCase):
         cls._tmp = tempfile.mkdtemp(prefix="gate-net-")
         cls.image = os.path.join(cls._tmp, "provisioned.bin")
         try:
-            cls.provisioning = cls._provision()
+            cls.provisioning = provision(cls.broker.port, cls.image)
         except BaseException:
             cls.tearDownClass()
             raise
@@ -94,39 +64,6 @@ class TestNetwork(GateTestCase):
     def tearDownClass(cls):
         cls.broker.close()
         shutil.rmtree(cls._tmp, ignore_errors=True)
-
-    @classmethod
-    def _provision(cls) -> dict:
-        """Submits the provisioning form of a blank image; keeps the flash."""
-        http = free_port()
-        result = {}
-        # The firmware's AP is open: the emulator joins it without a password.
-        with GateEmu(hostfwd={http: 80}, extra_args=("--wifi-fw-ap-password", "")) as emu:
-            emu.boot()
-            if not emu.wait_for_log("starting provisioning hotspot", 3000):
-                raise AssertionError("blank image did not start provisioning")
-            page = {}
-            t = http_in_background(f"http://127.0.0.1:{http}/", None, page)
-            emu.run_until(lambda: not t.is_alive(), timeout_ms=120_000, step_ms=20)
-            result["form"] = page
-
-            form = urllib.parse.urlencode({
-                "ssid": EMU_SSID,
-                "wifi_password": EMU_PASSWORD,
-                "mqtt_host": FIRMWARE_BROKER_HOST,
-                "mqtt_port": str(cls.broker.port),
-            }).encode()
-            saved = {}
-            t = http_in_background(f"http://127.0.0.1:{http}/", form, saved)
-            emu.run_until(lambda: not t.is_alive(), timeout_ms=120_000, step_ms=20)
-            result["saved"] = saved
-
-            # The firmware reboots itself into station mode and connects.
-            result["rebooted"] = emu.run_until(lambda: emu.boots > 0, timeout_ms=5000, step_ms=10)
-            result["connected"] = emu.wait_for_log(CONNECTED_LOG, timeout_ms=60_000)
-            result["log"] = emu.log()
-            emu.save_flash(cls.image)
-        return result
 
     def setUp(self):
         self.broker.restart()

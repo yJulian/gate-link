@@ -30,6 +30,7 @@ cargo clippy --all-features --workspace -- -D warnings   # CI: warnings are hard
 cargo test-core                    # CI: host unit tests of the three crates above (alias, see below)
 cargo run                          # builds + flashes + monitors via espflash (see .cargo/config.toml runner)
 emu/run.sh                         # builds the real image and runs it in esp-emu (>= 1.3.0), see below
+emu/play.sh [--mqtt]               # the same image interactively: web page on http://127.0.0.1:8765
 ```
 
 `emu/` holds end-to-end tests of the *built firmware* in esp-emu (CI job
@@ -39,7 +40,10 @@ the emulated clock). `emu/test_gate.py` asserts pin mapping, debouncing,
 task wiring, relay interlocks and flash persistence across a chip reset;
 `emu/test_network.py` provisions through the firmware's soft AP and drives
 the gate over MQTT against a local mosquitto; `emu/test_current.py` feeds
-modelled 50 Hz clamp signals into the ADC pads. Gate *behaviour* still gets
+modelled 50 Hz clamp signals into the ADC pads. `emu/play.sh` runs the same
+image interactively in real time, with a local web page to work the inputs
+and the modelled leaves by hand (`emu/interactive.py`/`.html`; only that
+page's loop thread touches the emulator, the HTTP handlers queue commands). Gate *behaviour* still gets
 its test in `gate-core`; add an emu test when the wiring in `main.rs`, the
 hardware path or the network path matters. See `emu/README.md`.
 

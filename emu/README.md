@@ -15,6 +15,36 @@ emu/run.sh -v test_gate.TestGate.test_open_position_survives_reset
 Needs `esp-emu`, `espflash`, Python 3.10+ with no packages, and for
 `test_network` `mosquitto` + `mosquitto-clients` (skipped without them).
 
+## Trying it by hand
+
+```sh
+emu/play.sh                           # then open http://127.0.0.1:8765
+emu/play.sh --mqtt                    # + mosquitto; the ESP gets provisioned for it
+emu/play.sh --mqtt --flash gate.bin   # keep the ESP's flash between sessions
+```
+
+`interactive.py` runs the same image in real time and serves a page that
+works every input by hand:
+
+- **Inputs:** hold the buttons (push button, radio, wind sensor and reset,
+  bypass, BOOT) as on the board; the light barriers toggle.
+- **The gate:** both leaves from above at their *real* position, the
+  relays, the warning light, the motor currents of the last 60 s and the
+  firmware log.
+- **The physical world, per leaf:** its real travel time, an obstacle in
+  its way, its clamp (ok / not plugged in / faulty), and moving it by hand.
+- **Time:** pause, ½× to 10× (the harness holds the emulator's clock),
+  and a chip reset that keeps the flash.
+- **With `--mqtt`:** the broker traffic, and Open/Close/Stop/Bypass/Wind
+  reset sent the way Home Assistant does. The broker port (default 18830)
+  is open on localhost, e.g. for MQTT Explorer.
+
+`--flash FILE` starts from that file if it exists and saves the flash
+(position, learned travel times, config) back on exit, plus the model
+state beside it (`FILE.world.json`). A flash provisioned for MQTT gets its
+broker started again on the next run: without one, the ESP's connect
+attempts would stall the emulator (see the caveats below).
+
 ## What it covers (and what it doesn't)
 
 The gate logic is unit-tested on the host in `gate-core`, and the MQTT and

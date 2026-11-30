@@ -174,6 +174,35 @@ class LeafModel:
         self.obstacle: tuple[float, str | None] | None = None
         # Current the clamp reports while the motor is off (a fault).
         self.idle_a = 0.0
+        # No clamp plugged in: the pad only sees the bias, flat.
+        self.missing = False
+        # The motor current during the last step (A RMS), and its direction.
+        self.last_amps = 0.0
+        self.direction: str | None = None
+
+    @property
+    def position(self) -> float:
+        """Real position, 0.0 = closed .. 1.0 = open."""
+        return self.position_ms / self.full_ms
+
+    @property
+    def clamp(self) -> str:
+        """"ok", "missing" (nothing plugged in) or "faulty" (reads 1 A
+        with the motor off)."""
+        return "missing" if self.missing else "faulty" if self.idle_a else "ok"
+
+    @clamp.setter
+    def clamp(self, mode: str):
+        if mode not in ("ok", "missing", "faulty"):
+            raise ValueError(mode)
+        self.missing = mode == "missing"
+        self.idle_a = 1.0 if mode == "faulty" else 0.0
+
+    def set_travel(self, full_ms: float):
+        """A new real travel time, keeping the leaf where it is."""
+        position = self.position
+        self.full_ms = full_ms
+        self.position_ms = position * full_ms
 
     def blocked(self, direction: str, now_ms: float) -> bool:
         at_end = self.position_ms >= self.full_ms if direction == "open" else self.position_ms <= 0
@@ -184,6 +213,11 @@ class LeafModel:
         """Advances the leaf over one step from the relay levels at its
         start; returns the motor current (A RMS) during it."""
         direction = "open" if levels[self.open_pin] else "close" if levels[self.close_pin] else None
+        self.direction = direction
+        self.last_amps = self._step(direction, now_ms, step_ms)
+        return self.last_amps
+
+    def _step(self, direction: str | None, now_ms: float, step_ms: float) -> float:
         if direction is None:
             self.running = None
             return self.idle_a
@@ -208,13 +242,32 @@ class MotorWorld:
     def __init__(self, emu: "GateEmu", a: LeafModel, b: LeafModel):
         self.emu, self.leaves = emu, (a, b)
         emu.before_step = self.before_step
+        # Relay pins the firmware has driven since the last chip reset.
+        # Before that they are released, which esp-emu reports as high -
+        # not "motor on" (on the board the pull-downs keep the relays off).
+        self._driven: set[int] = set()
+        self._boots = emu.boots
+
+    def _relay_levels(self) -> dict[int, bool]:
+        emu = self.emu
+        if emu.boots != self._boots:
+            self._driven.clear()
+            self._boots = emu.boots
+        levels = {}
+        for leaf in self.leaves:
+            for pin in (leaf.open_pin, leaf.close_pin):
+                if not emu.levels[pin]:
+                    self._driven.add(pin)
+                levels[pin] = emu.levels[pin] and pin in self._driven
+        return levels
 
     def before_step(self, start_ns: int, length_ns: int):
         now_ms, step_ms = start_ns / MS, length_ns / MS
         count = max(1, length_ns // WAVE_PERIOD_NS)
+        levels = self._relay_levels()
         for leaf in self.leaves:
-            amps = leaf.step(self.emu.levels, now_ms, step_ms)
-            peak_mv = amps * CLAMP_MV_PER_A * math.sqrt(2)
+            amps = leaf.step(levels, now_ms, step_ms)
+            peak_mv = 0.0 if leaf.missing else amps * CLAMP_MV_PER_A * math.sqrt(2)
             wave = [
                 CLAMP_BIAS_MV + peak_mv * math.sin(2 * math.pi * MAINS_HZ * (start_ns + k * WAVE_PERIOD_NS) / 1e9)
                 for k in range(count)

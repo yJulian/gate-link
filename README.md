@@ -104,6 +104,7 @@ cargo fmt --all -- --check
 cargo clippy --all-features --workspace -- -D warnings
 cargo test-core                    # host unit tests (gate-core, app-core, MQTT client)
 emu/run.sh                         # the built image in esp-emu (see emu/README.md)
+emu/play.sh                        # ... interactively, with a web page to work the inputs by hand
 cargo run                          # builds, flashes and opens a serial monitor via espflash
 ```
 

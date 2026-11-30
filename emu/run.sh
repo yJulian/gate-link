@@ -4,6 +4,7 @@
 # Extra arguments go to unittest, e.g.:
 #   emu/run.sh -v                 # everything (test_gate + test_network)
 #   emu/run.sh test_gate.TestGate.test_push_button_opens
+#   emu/run.sh --build-only       # just the image (emu/play.sh uses it)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -22,6 +23,10 @@ cargo build --release
 mkdir -p target/emu
 espflash save-image --chip esp32s3 --merge --partition-table partitions.csv \
     target/xtensa-esp32s3-none-elf/release/mqtt_gate target/emu/flash.bin
+
+if [ "${1:-}" = "--build-only" ]; then
+    exit 0
+fi
 
 cd emu
 exec python3 -m unittest "$@"   # no arguments: every test_*.py

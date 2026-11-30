@@ -26,3 +26,6 @@ target/
 
 # Python bytecode (emu/ test harness)
 __pycache__/
+
+# Kept emulator flash (emu/play.sh --flash) and its model state
+*.world.json
