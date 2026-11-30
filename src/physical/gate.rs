@@ -5,16 +5,18 @@
 //! lives in the hardware-independent `gate-core` crate, where it's
 //! unit-tested.
 
-use app_core::mqtt::{Command, state_messages};
+use app_core::mqtt::{Command, current_messages, state_messages};
 use app_core::storage::GateState;
 use esp_hal::gpio::Output;
-use gate_core::{Controls, Gate, LeafTiming, Motor, Snapshot};
+use gate_core::{Controls, Gate, Leaf, LeafTiming, Motor, Snapshot};
 use log::warn;
 use mqtt_async_embedded::packet::QoS;
 
 use crate::infra::mqtt_client;
 use crate::infra::storage::{self, SharedFlash};
-use crate::physical::gate_config::{END_STOP_OVERRUN, REVERSE_PAUSE, WARNING_LIGHT_HALF_PERIOD};
+use crate::physical::gate_config::{
+    CURRENT_LIMITS, END_STOP_OVERRUN, REVERSE_PAUSE, WARNING_LIGHT_HALF_PERIOD,
+};
 
 pub struct MotorSettings {
     /// Already driven low - created first thing in `main` so the relays never
@@ -65,7 +67,29 @@ pub fn arm_barrier_bypass() {
     execute(Command::SetBarrierBypass(true));
 }
 
-/// Publishes the current cover, wind-lock and barrier-bypass state
+/// A motor current sample from `physical::current`. Never blocks.
+pub fn current_sample(leaf: Leaf, ma: u16) {
+    CONTROLS.current_sample(leaf, ma);
+}
+
+/// Whether `leaf`'s motor is energized right now.
+pub fn energized(leaf: Leaf) -> bool {
+    CONTROLS.energized(leaf)
+}
+
+/// Publishes both motor currents (not retained: a measurement, stale once
+/// published) - only while the broker is connected, never queued. Never
+/// blocks.
+pub fn publish_currents() {
+    if !mqtt_client::is_connected() {
+        return;
+    }
+    for (topic, payload) in current_messages(&CONTROLS) {
+        mqtt_client::publish(topic, payload.as_bytes(), QoS::AtMostOnce, false);
+    }
+}
+
+/// Publishes the current cover, wind-lock, barrier-bypass and obstacle state
 /// (retained). Never blocks:
 /// if MQTT is down the message is simply queued or dropped, and the full
 /// state is republished on the next (re)connect anyway.
@@ -118,6 +142,9 @@ pub async fn task(
         initial_wind_locked,
         publish_state,
     );
+    if let Some(limits) = CURRENT_LIMITS {
+        gate = gate.with_current_monitoring(limits);
+    }
     // What's in flash right now, so unchanged state isn't rewritten.
     let mut saved = to_gate_state(gate.snapshot());
 

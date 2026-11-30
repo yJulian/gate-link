@@ -2,10 +2,11 @@
 src/bin/main.rs, timing as in src/physical/gate_config.rs), `GateEmu` and a
 TestCase base that checks the relay interlocks after every test."""
 
+import math
 import os
 import unittest
 
-from cosim import Emulator, Edge
+from cosim import MS, Edge, Emulator
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 IMAGE = os.environ.get("GATE_EMU_IMAGE", os.path.join(HERE, "..", "target", "emu", "flash.bin"))
@@ -44,6 +45,7 @@ class GateEmu(Emulator):
     lamp watched."""
 
     def __init__(self, image: str = IMAGE, **kwargs):
+        kwargs.setdefault("analog_pins", (CLAMP_A, CLAMP_B))
         super().__init__(image, INPUTS, RELAYS + (LAMP,), **kwargs)
 
     def boot(self):
@@ -140,3 +142,81 @@ class GateTestCase(unittest.TestCase):
         lo, hi = PRESS_LATENCY_MS
         self.assertTrue(lo <= latency <= hi, f"press took {latency:.1f}ms to act")
         return starts[0]
+
+
+# ------------------------------------------------------------ motor currents
+
+# src/bin/main.rs / src/physical/current.rs: one clamp per leaf on ADC1.
+CLAMP_A, CLAMP_B = 1, 2
+CLAMP_BIAS_MV = 1650
+CLAMP_MV_PER_A = 200  # SCT-013-005: 5 A -> 1 V RMS
+
+INRUSH_MS = 800
+INRUSH_A = 3.0
+RUNNING_A = 1.0
+STALL_A = 1.9
+
+MAINS_HZ = 50
+WAVE_PERIOD_NS = 1_000_000  # a voltage every 1 ms: 20 per mains period, 2x the ADC's 500 Hz
+
+
+class LeafModel:
+    """One leaf as the physical world sees it: it moves while one of its
+    relays is energized, at its *real* speed, and its motor draws inrush,
+    running or stall current (against the end stop or an obstacle)."""
+
+    def __init__(self, open_pin: int, close_pin: int, clamp_pin: int, full_ms: float, open: bool = False):
+        self.open_pin, self.close_pin, self.clamp_pin = open_pin, close_pin, clamp_pin
+        self.full_ms = full_ms
+        self.position_ms = full_ms if open else 0.0
+        self.running: tuple[str, float] | None = None  # (direction, since_ms)
+        # (from_ms, direction or None for both): something blocks the leaf.
+        self.obstacle: tuple[float, str | None] | None = None
+        # Current the clamp reports while the motor is off (a fault).
+        self.idle_a = 0.0
+
+    def blocked(self, direction: str, now_ms: float) -> bool:
+        at_end = self.position_ms >= self.full_ms if direction == "open" else self.position_ms <= 0
+        obstacle = self.obstacle is not None and now_ms >= self.obstacle[0] and self.obstacle[1] in (None, direction)
+        return at_end or obstacle
+
+    def step(self, levels: dict[int, bool], now_ms: float, step_ms: float) -> float:
+        """Advances the leaf over one step from the relay levels at its
+        start; returns the motor current (A RMS) during it."""
+        direction = "open" if levels[self.open_pin] else "close" if levels[self.close_pin] else None
+        if direction is None:
+            self.running = None
+            return self.idle_a
+        if self.running is None or self.running[0] != direction:
+            self.running = (direction, now_ms)
+        if now_ms - self.running[1] < INRUSH_MS:
+            current = INRUSH_A
+        elif self.blocked(direction, now_ms):
+            current = STALL_A
+        else:
+            current = RUNNING_A
+        if not self.blocked(direction, now_ms):
+            delta = step_ms if direction == "open" else -step_ms
+            self.position_ms = min(self.full_ms, max(0.0, self.position_ms + delta))
+        return current
+
+
+class MotorWorld:
+    """Both leaves, feeding each clamp's output (a 50 Hz sine around the
+    bias, scaled to the motor current) into its ADC pad, step by step."""
+
+    def __init__(self, emu: "GateEmu", a: LeafModel, b: LeafModel):
+        self.emu, self.leaves = emu, (a, b)
+        emu.before_step = self.before_step
+
+    def before_step(self, start_ns: int, length_ns: int):
+        now_ms, step_ms = start_ns / MS, length_ns / MS
+        count = max(1, length_ns // WAVE_PERIOD_NS)
+        for leaf in self.leaves:
+            amps = leaf.step(self.emu.levels, now_ms, step_ms)
+            peak_mv = amps * CLAMP_MV_PER_A * math.sqrt(2)
+            wave = [
+                CLAMP_BIAS_MV + peak_mv * math.sin(2 * math.pi * MAINS_HZ * (start_ns + k * WAVE_PERIOD_NS) / 1e9)
+                for k in range(count)
+            ]
+            self.emu.analog_wave(leaf.clamp_pin, start_ns, WAVE_PERIOD_NS, wave)

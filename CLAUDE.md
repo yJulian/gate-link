@@ -17,7 +17,7 @@ ESP32 lives in three hardware-independent workspace crates that *are*
 unit-tested on the host:
 
 - `gate-core` — gate control: relay timing, safety inputs, barrier bypass,
-  warning light, input debouncing.
+  warning light, input debouncing, motor current monitoring.
 - `app-core` — provisioning config + form, MQTT topics/commands/state, HA
   discovery configs, the flash record format.
 - `vendor/mqtt-async-embedded` — the patched MQTT client (wire format,
@@ -38,7 +38,8 @@ relay/lamp edge over esp-emu's co-simulation socket, in lockstep (it holds
 the emulated clock). `emu/test_gate.py` asserts pin mapping, debouncing,
 task wiring, relay interlocks and flash persistence across a chip reset;
 `emu/test_network.py` provisions through the firmware's soft AP and drives
-the gate over MQTT against a local mosquitto. Gate *behaviour* still gets
+the gate over MQTT against a local mosquitto; `emu/test_current.py` feeds
+modelled 50 Hz clamp signals into the ADC pads. Gate *behaviour* still gets
 its test in `gate-core`; add an emu test when the wiring in `main.rs`, the
 hardware path or the network path matters. See `emu/README.md`.
 
@@ -77,8 +78,9 @@ Three-layer split, enforced by module docs (`src/app/mod.rs`,
 - **`app/`** — what the device does with the MQTT connection `infra` provides:
   the central inbound message handler and HA discovery config publishing.
 - **`physical/`** — GPIO-level gate control: wiring the `gate-core` logic to
-  real relay outputs, the timing constants (`gate_config.rs`), and generic
-  debounced input watchers.
+  real relay outputs, the timing constants (`gate_config.rs`), generic
+  debounced input watchers, and the motor current clamps on ADC1
+  (`current.rs`).
 
 `src/lib.rs` just re-exports these three plus the `mk_static!` macro
 (promotes a runtime value to `&'static mut` via a leaked `StaticCell` — the
@@ -179,6 +181,22 @@ task that persists each settled `Snapshot` to flash.
   everything except barrier 1; barrier 1 always stops; barrier 2 only blocks
   closing. `impulse` is resolved inside the gate task (moving → stop; closed
   → open; open → close; stopped mid-travel → opposite of last direction).
+- Motor current monitoring (`gate_core::current`, enabled with
+  `Gate::with_current_monitoring(gate_config::CURRENT_LIMITS)`): one
+  SCT-013 clamp per leaf on GPIO1/2 (ADC1). `physical::current` samples at
+  500 Hz, makes an RMS value (`RmsWindow`) every 100 ms and feeds it to
+  `Controls::current_sample`; while both motors are off it only measures
+  one window per second (so the CPU can sleep). Inside `Gate::drive` a
+  per-leaf `LeafGuard` ignores the inrush, learns the running current and
+  trips on a sustained rise: in the last `end_zone_percent` of the travel
+  that's the end stop (`Motor::reached_end` stops the leaf and sets its
+  position to the exact end), elsewhere an obstacle (both stop, `obstacle`
+  flag set, then `Gate::run` backs off once with `drive(opposite,
+  Some(obstacle_reverse))`, where a leaf skips its initial delay if the
+  other one doesn't move). `SensorCheck` distrusts a clamp that reads
+  current with its motor off; that leaf then runs on time alone. Gate
+  scenarios with a physical leaf model are in
+  `gate-core/src/gate/current_tests.rs`.
 - `set_barrier_bypass` (MQTT switch, or a press on the IN7 input) arms a
   one-shot bypass: the next movement that energizes a motor ignores both
   light barriers, then the bypass clears itself. It is never persisted.

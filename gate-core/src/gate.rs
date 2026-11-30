@@ -1,13 +1,14 @@
 use core::convert::Infallible;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 
 use embassy_futures::select::{Either, Either4, select, select4};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
-use embassy_time::{Instant, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use embedded_hal::digital::OutputPin;
 use log::{info, warn};
 
+use crate::current::{CurrentLimits, LeafGuard};
 use crate::motor::{Direction, Motor};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -29,6 +30,22 @@ pub enum CoverState {
     Opening,
     Closed,
     Closing,
+}
+
+/// One of the two gate leaves.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Leaf {
+    A,
+    B,
+}
+
+impl Leaf {
+    fn index(self) -> usize {
+        match self {
+            Leaf::A => 0,
+            Leaf::B => 1,
+        }
+    }
 }
 
 /// Leaf positions and wind lock after a command settled - what the firmware
@@ -58,9 +75,10 @@ pub struct Controls {
     /// picked up yet. Safety conditions are re-checked by the gate itself
     /// when it acts, so they can't be lost here.
     command: Signal<CriticalSectionRawMutex, GateCommand>,
-    /// Wakes a running movement whenever a light barrier changes, so it
-    /// re-checks whether it's still allowed to move.
-    barrier_changed: Signal<CriticalSectionRawMutex, ()>,
+    /// Wakes a running movement whenever a light barrier (or its bypass)
+    /// changes or a new motor current sample arrives, so it re-checks
+    /// whether it's still allowed to move.
+    recheck: Signal<CriticalSectionRawMutex, ()>,
     /// Tells the gate the wind lock was reset, so it publishes/persists the
     /// new state - without interrupting a movement, unlike a command.
     wind_lock_reset: Signal<CriticalSectionRawMutex, ()>,
@@ -90,6 +108,15 @@ pub struct Controls {
     /// Wakes the warning light whenever [`Controls::warning_light_active`]
     /// may have turned true.
     light_changed: Signal<CriticalSectionRawMutex, ()>,
+    /// Latest motor current per leaf (mA RMS), and a sequence number that
+    /// counts up with every sample, so the gate looks at each one once.
+    current_ma: [AtomicU16; 2],
+    current_seq: [AtomicU32; 2],
+    /// Whether each leaf's motor is energized right now.
+    energized: [AtomicBool; 2],
+    /// Set when the motor current stopped the last movement short of an
+    /// end (an obstacle); cleared when the next movement is commanded.
+    obstacle: AtomicBool,
 }
 
 impl Default for Controls {
@@ -102,7 +129,7 @@ impl Controls {
     pub const fn new() -> Self {
         Controls {
             command: Signal::new(),
-            barrier_changed: Signal::new(),
+            recheck: Signal::new(),
             wind_lock_reset: Signal::new(),
             current_direction: AtomicU8::new(DIR_IDLE),
             last_direction: AtomicU8::new(DIR_CLOSING),
@@ -112,6 +139,10 @@ impl Controls {
             barrier2_active: AtomicBool::new(false),
             barrier_bypass: AtomicBool::new(false),
             light_changed: Signal::new(),
+            current_ma: [AtomicU16::new(0), AtomicU16::new(0)],
+            current_seq: [AtomicU32::new(0), AtomicU32::new(0)],
+            energized: [AtomicBool::new(false), AtomicBool::new(false)],
+            obstacle: AtomicBool::new(false),
         }
     }
 
@@ -177,7 +208,7 @@ impl Controls {
     /// Light barrier 1 (always stops, regardless of direction).
     pub fn barrier1_set(&self, active: bool) {
         self.barrier1_active.store(active, Ordering::Relaxed);
-        self.barrier_changed.signal(());
+        self.recheck.signal(());
         if !active && self.wind_locked() {
             // Keep pursuing "always open" once the obstruction clears.
             self.send(GateCommand::Open);
@@ -187,7 +218,7 @@ impl Controls {
     /// Light barrier 2 (only stops closing; opening is never affected).
     pub fn barrier2_set(&self, active: bool) {
         self.barrier2_active.store(active, Ordering::Relaxed);
-        self.barrier_changed.signal(());
+        self.recheck.signal(());
     }
 
     /// Arms (or disarms) the light barrier bypass: the next open/close
@@ -197,12 +228,47 @@ impl Controls {
     pub fn set_barrier_bypass(&self, active: bool) {
         self.barrier_bypass.store(active, Ordering::Relaxed);
         // A running movement re-checks whether it's still allowed to move.
-        self.barrier_changed.signal(());
+        self.recheck.signal(());
         self.light_changed.signal(());
     }
 
     pub fn barrier_bypass(&self) -> bool {
         self.barrier_bypass.load(Ordering::Relaxed)
+    }
+
+    /// One motor current sample of `leaf` (mA RMS), from the firmware's
+    /// current measurement. Never blocks.
+    pub fn current_sample(&self, leaf: Leaf, ma: u16) {
+        self.current_ma[leaf.index()].store(ma, Ordering::Relaxed);
+        self.current_seq[leaf.index()].fetch_add(1, Ordering::Relaxed);
+        self.recheck.signal(());
+    }
+
+    /// The latest motor current sample of `leaf`, in mA.
+    pub fn current_ma(&self, leaf: Leaf) -> u16 {
+        self.current_ma[leaf.index()].load(Ordering::Relaxed)
+    }
+
+    fn current(&self, leaf: Leaf) -> (u32, u16) {
+        (
+            self.current_seq[leaf.index()].load(Ordering::Relaxed),
+            self.current_ma(leaf),
+        )
+    }
+
+    /// Whether `leaf`'s motor is energized right now.
+    pub fn energized(&self, leaf: Leaf) -> bool {
+        self.energized[leaf.index()].load(Ordering::Relaxed)
+    }
+
+    fn set_energized(&self, leaf: Leaf, on: bool) {
+        self.energized[leaf.index()].store(on, Ordering::Relaxed);
+    }
+
+    /// Whether the last movement was stopped by an obstacle (motor current
+    /// rising away from the ends). Stays set until the next movement.
+    pub fn obstacle(&self) -> bool {
+        self.obstacle.load(Ordering::Relaxed)
     }
 
     /// The warning light blinks while the gate moves (including initial
@@ -275,6 +341,15 @@ fn command_for(direction: Direction) -> GateCommand {
     }
 }
 
+/// How a movement ended.
+enum Outcome {
+    /// Completed, blocked or interrupted, with the command that interrupted
+    /// it (to run next), if any.
+    Done(Option<GateCommand>),
+    /// A leaf's motor current rose away from its end: both leaves stopped.
+    Obstacle,
+}
+
 /// Where one leaf is within the current movement.
 #[derive(Clone, Copy)]
 enum Phase {
@@ -297,6 +372,9 @@ pub struct Gate<'c, P> {
     notify: fn(),
     /// A command that interrupted the previous movement, executed next.
     pending: Option<GateCommand>,
+    /// Motor current monitoring, if enabled; one watch per leaf.
+    limits: Option<CurrentLimits>,
+    guards: [LeafGuard; 2],
 }
 
 impl<'c, P: OutputPin<Error = Infallible>> Gate<'c, P> {
@@ -320,9 +398,22 @@ impl<'c, P: OutputPin<Error = Infallible>> Gate<'c, P> {
             b,
             notify,
             pending: initial_wind_locked.then_some(GateCommand::Open),
+            limits: None,
+            guards: [LeafGuard::new(), LeafGuard::new()],
         };
         gate.settle();
         gate
+    }
+
+    /// Watches the motor currents fed into
+    /// [`Controls::current_sample`]: a rise near the end of the travel is
+    /// the end stop (the leaf stops there, its position is set to that
+    /// end), a rise anywhere else an obstacle (both leaves stop and back
+    /// off for [`CurrentLimits::obstacle_reverse`]). Without it, or without
+    /// samples, the leaves run on time alone.
+    pub fn with_current_monitoring(mut self, limits: CurrentLimits) -> Self {
+        self.limits = Some(limits);
+        self
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -351,8 +442,8 @@ impl<'c, P: OutputPin<Error = Infallible>> Gate<'c, P> {
         let command = self.controls.resolve_impulse(command);
         info!("Gate command: {command:?}");
         self.pending = match command {
-            GateCommand::Open => self.drive(Direction::Opening).await,
-            GateCommand::Close => self.drive(Direction::Closing).await,
+            GateCommand::Open => self.run(Direction::Opening).await,
+            GateCommand::Close => self.run(Direction::Closing).await,
             GateCommand::Stop | GateCommand::Impulse => {
                 self.a.stop();
                 self.b.stop();
@@ -379,44 +470,117 @@ impl<'c, P: OutputPin<Error = Infallible>> Gate<'c, P> {
         snapshot
     }
 
+    /// An OPEN/CLOSE command: moves the gate, and if an obstacle stops it,
+    /// backs off briefly - never again after that, so it can't oscillate.
+    /// Backing off is an ordinary movement in the other direction: it obeys
+    /// the light barriers and the wind lock (no closing while it holds) and
+    /// any new command interrupts it.
+    async fn run(&mut self, direction: Direction) -> Option<GateCommand> {
+        self.controls.obstacle.store(false, Ordering::Relaxed);
+        match self.drive(direction, None).await {
+            Outcome::Done(pending) => pending,
+            Outcome::Obstacle => {
+                // Announce the obstacle now, not only once the back-off ends.
+                (self.notify)();
+                let back_off = self.limits.map(|limits| limits.obstacle_reverse);
+                match back_off {
+                    Some(max_run) => match self.drive(direction.opposite(), Some(max_run)).await {
+                        Outcome::Done(pending) => pending,
+                        Outcome::Obstacle => None,
+                    },
+                    None => None,
+                }
+            }
+        }
+    }
+
     /// Moves both leaves in `direction`: each leaf waits its own initial
-    /// delay, then runs until it reaches the end (plus overrun). Returns
-    /// early - with both motors stopped - on a light barrier/wind lock block
-    /// or on any command other than one for the same direction; a command
-    /// for the opposite direction is handed back to be executed next. A
-    /// movement that energized a motor uses up an armed barrier bypass.
-    async fn drive(&mut self, direction: Direction) -> Option<GateCommand> {
+    /// delay, then runs until it reaches the end (plus overrun) - or, with
+    /// current monitoring, until its motor current says it hit the end
+    /// stop. Returns early - with both motors stopped - on a light
+    /// barrier/wind lock block, on an obstacle, or on any command other
+    /// than one for the same direction; a command for the opposite
+    /// direction is handed back to be executed next. A movement that
+    /// energized a motor uses up an armed barrier bypass.
+    ///
+    /// `back_off`: a short movement after an obstacle - each leaf runs at
+    /// most this long, and a leaf only waits its initial delay if the other
+    /// leaf moves too (the delays order the leaves; alone, there is nothing
+    /// to order, and the leaf at the obstacle should back off at once).
+    async fn drive(&mut self, direction: Direction, back_off: Option<Duration>) -> Outcome {
         let controls = self.controls;
         if let Some(reason) = controls.blocked(direction) {
             warn!("Not moving: {reason}");
-            return None;
+            return Outcome::Done(None);
         }
         controls.set_direction(direction);
         (self.notify)();
 
         let now = Instant::now();
-        let a_phase = plan(&self.a, direction, now);
-        let b_phase = plan(&self.b, direction, now);
-        let mut leaves = [(&mut self.a, a_phase), (&mut self.b, b_phase)];
+        let alone = |other: &Motor<P>| back_off.is_some() && other.run_time(direction).is_none();
+        let a_phase = plan(&self.a, direction, now, alone(&self.b));
+        let b_phase = plan(&self.b, direction, now, alone(&self.a));
+        let limits = self.limits;
+        let [guard_a, guard_b] = &mut self.guards;
+        let mut leaves = [
+            (Leaf::A, &mut self.a, a_phase, guard_a),
+            (Leaf::B, &mut self.b, b_phase, guard_b),
+        ];
         let mut moved = false;
 
         let result = loop {
             if let Some(reason) = controls.blocked(direction) {
                 warn!("Stopping: {reason}");
-                break None;
+                break Outcome::Done(None);
             }
 
             let now = Instant::now();
+            // The motor currents first, before any leaf starts at this
+            // instant: an obstacle must stop the gate without energizing
+            // another motor for a moment.
+            if let Some(limits) = &limits {
+                let mut obstacle = false;
+                for (leaf, motor, phase, guard) in leaves.iter_mut() {
+                    let leaf = *leaf;
+                    let Phase::Running(_) = *phase else {
+                        continue;
+                    };
+                    let (seq, ma) = controls.current(leaf);
+                    if !(guard.is_new(seq) && guard.sample(limits, ma, now)) {
+                        continue;
+                    }
+                    guard.stop();
+                    if motor.in_end_zone(direction, limits.end_zone_percent, now) {
+                        info!("Leaf {leaf:?} reached its end stop ({ma} mA)");
+                        motor.reached_end(direction);
+                        controls.set_energized(leaf, false);
+                        *phase = Phase::Done;
+                    } else {
+                        warn!("Obstacle at leaf {leaf:?}: motor current {ma} mA");
+                        obstacle = true;
+                    }
+                }
+                if obstacle {
+                    controls.obstacle.store(true, Ordering::Relaxed);
+                    break Outcome::Obstacle;
+                }
+            }
+
             let mut next_deadline: Option<Instant> = None;
-            for (motor, phase) in leaves.iter_mut() {
+            for (leaf, motor, phase, guard) in leaves.iter_mut() {
+                let leaf = *leaf;
                 if let Phase::Waiting(start_at) = *phase
                     && now >= start_at
                 {
                     *phase = match motor.run_time(direction) {
                         Some(run_time) => {
                             motor.start(direction);
+                            controls.set_energized(leaf, true);
+                            guard.start(direction, now);
+                            // Samples from before the start don't count.
+                            guard.is_new(controls.current(leaf).0);
                             moved = true;
-                            Phase::Running(now + run_time)
+                            Phase::Running(now + back_off.map_or(run_time, |max| run_time.min(max)))
                         }
                         None => Phase::Done,
                     };
@@ -425,6 +589,8 @@ impl<'c, P: OutputPin<Error = Infallible>> Gate<'c, P> {
                     && now >= stop_at
                 {
                     motor.stop();
+                    guard.stop();
+                    controls.set_energized(leaf, false);
                     *phase = Phase::Done;
                 }
                 let deadline = match *phase {
@@ -435,28 +601,32 @@ impl<'c, P: OutputPin<Error = Infallible>> Gate<'c, P> {
             }
 
             let Some(next_deadline) = next_deadline else {
-                break None;
+                break Outcome::Done(None);
             };
 
             match select4(
                 Timer::at(next_deadline),
                 controls.command.wait(),
-                controls.barrier_changed.wait(),
+                controls.recheck.wait(),
                 controls.wind_lock_reset.wait(),
             )
             .await
             {
                 Either4::Second(command) if command == command_for(direction) => {}
-                Either4::Second(GateCommand::Stop | GateCommand::Impulse) => break None,
-                Either4::Second(command) => break Some(command),
+                Either4::Second(GateCommand::Stop | GateCommand::Impulse) => {
+                    break Outcome::Done(None);
+                }
+                Either4::Second(command) => break Outcome::Done(Some(command)),
                 Either4::First(()) | Either4::Third(()) => {}
                 // Keeps moving; just announce the cleared lock right away.
                 Either4::Fourth(()) => (self.notify)(),
             }
         };
 
-        for (motor, _) in leaves.iter_mut() {
+        for (leaf, motor, _, guard) in leaves.iter_mut() {
             motor.stop();
+            guard.stop();
+            controls.set_energized(*leaf, false);
         }
         if moved && controls.barrier_bypass.swap(false, Ordering::Relaxed) {
             info!("Light barrier bypass used up");
@@ -469,12 +639,21 @@ fn plan<P: OutputPin<Error = Infallible>>(
     motor: &Motor<P>,
     direction: Direction,
     now: Instant,
+    skip_initial_delay: bool,
 ) -> Phase {
     if motor.run_time(direction).is_none() {
         return Phase::Done;
     }
-    Phase::Waiting((now + motor.initial_delay(direction)).max(motor.ready_at()))
+    let delay = if skip_initial_delay {
+        Duration::from_ticks(0)
+    } else {
+        motor.initial_delay(direction)
+    };
+    Phase::Waiting((now + delay).max(motor.ready_at()))
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod current_tests;

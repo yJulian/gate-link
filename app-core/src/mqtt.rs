@@ -3,7 +3,10 @@
 //! mirror [`Controls`] to Home Assistant. The firmware's `mqtt_handler` and
 //! `physical::gate` only move these between the broker and the gate.
 
-use gate_core::{Controls, CoverState};
+use alloc::format;
+use alloc::string::String;
+
+use gate_core::{Controls, CoverState, Leaf};
 
 pub(crate) const NODE_ID: &str = "mqtt_gate";
 
@@ -23,6 +26,17 @@ pub(crate) const BARRIER_BYPASS_CONFIG_TOPIC: &str =
     "homeassistant/switch/mqtt_gate_barrier_bypass/config";
 pub(crate) const BARRIER_BYPASS_COMMAND_TOPIC: &str = "mqtt_gate/barrier_bypass/set";
 pub(crate) const BARRIER_BYPASS_STATE_TOPIC: &str = "mqtt_gate/barrier_bypass/state";
+
+/// Set when the motor current stopped the last movement away from the ends.
+pub(crate) const OBSTACLE_CONFIG_TOPIC: &str =
+    "homeassistant/binary_sensor/mqtt_gate_obstacle/config";
+pub(crate) const OBSTACLE_STATE_TOPIC: &str = "mqtt_gate/obstacle/state";
+
+/// Motor current per leaf, in A (see [`current_messages`]).
+pub(crate) const CURRENT_A_CONFIG_TOPIC: &str = "homeassistant/sensor/mqtt_gate_current_a/config";
+pub(crate) const CURRENT_A_STATE_TOPIC: &str = "mqtt_gate/leaf_a/current";
+pub(crate) const CURRENT_B_CONFIG_TOPIC: &str = "homeassistant/sensor/mqtt_gate_current_b/config";
+pub(crate) const CURRENT_B_STATE_TOPIC: &str = "mqtt_gate/leaf_b/current";
 
 pub(crate) const BUTTON_CONFIG_TOPIC: &str = "homeassistant/button/mqtt_gate_impulse/config";
 pub(crate) const BUTTON_COMMAND_TOPIC: &str = "mqtt_gate/impulse/set";
@@ -107,8 +121,9 @@ fn on_off(on: bool) -> &'static str {
 }
 
 /// The retained `(topic, payload)` state messages for the current state of
-/// `controls`: cover position/movement, wind lock and barrier bypass.
-pub fn state_messages(controls: &Controls) -> [(&'static str, &'static str); 3] {
+/// `controls`: cover position/movement, wind lock, barrier bypass and the
+/// obstacle flag.
+pub fn state_messages(controls: &Controls) -> [(&'static str, &'static str); 4] {
     let cover = match controls.cover_state() {
         CoverState::Open => OPEN_STATE,
         CoverState::Opening => OPENING_STATE,
@@ -122,6 +137,22 @@ pub fn state_messages(controls: &Controls) -> [(&'static str, &'static str); 3] 
             BARRIER_BYPASS_STATE_TOPIC,
             on_off(controls.barrier_bypass()),
         ),
+        (OBSTACLE_STATE_TOPIC, on_off(controls.obstacle())),
+    ]
+}
+
+/// The motor current of each leaf as `(topic, payload)`, in A with two
+/// decimals ("1.25") - the latest sample from
+/// [`Controls::current_sample`].
+pub fn current_messages(controls: &Controls) -> [(&'static str, String); 2] {
+    let amps = |leaf| {
+        // Round to 10 mA first, so 1999 mA reads "2.00", not "1.00".
+        let centiamps = (controls.current_ma(leaf) as u32 + 5) / 10;
+        format!("{}.{:02}", centiamps / 100, centiamps % 100)
+    };
+    [
+        (CURRENT_A_STATE_TOPIC, amps(Leaf::A)),
+        (CURRENT_B_STATE_TOPIC, amps(Leaf::B)),
     ]
 }
 

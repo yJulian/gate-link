@@ -9,6 +9,15 @@ pub enum Direction {
     Closing,
 }
 
+impl Direction {
+    pub fn opposite(self) -> Direction {
+        match self {
+            Direction::Opening => Direction::Closing,
+            Direction::Closing => Direction::Opening,
+        }
+    }
+}
+
 /// Per-leaf timing, see the firmware's `physical::gate_config` for the
 /// installation's values.
 #[derive(Clone, Copy, Debug)]
@@ -120,25 +129,54 @@ impl<P: OutputPin<Error = Infallible>> Motor<P> {
         Some(Duration::from_millis(full * remaining as u64 / 255) + self.end_stop_overrun)
     }
 
+    /// Where the leaf is right now by the time-based estimate - `position`
+    /// plus whatever the running relay has moved it since it was energized.
+    pub(crate) fn estimated_position(&self, now: Instant) -> u8 {
+        let State::Running(direction, start) = self.state else {
+            return self.position;
+        };
+        let full = self.full_duration(direction).as_millis().max(1);
+        let travelled = ((now - start).as_millis() * 255 / full).min(255) as u8;
+        match direction {
+            Direction::Opening => self.position.saturating_add(travelled),
+            Direction::Closing => self.position.saturating_sub(travelled),
+        }
+    }
+
+    /// Whether the leaf, running in `direction`, is within the last
+    /// `percent` of its travel by the estimate (or past it, in the overrun).
+    pub(crate) fn in_end_zone(&self, direction: Direction, percent: u8, now: Instant) -> bool {
+        let position = self.estimated_position(now) as u32;
+        let remaining = match direction {
+            Direction::Opening => 255 - position,
+            Direction::Closing => position,
+        };
+        remaining * 100 <= 255 * percent as u32
+    }
+
+    /// The leaf is at its end stop in `direction` (the motor current said
+    /// so): releases the relays and corrects the position to that end.
+    pub(crate) fn reached_end(&mut self, direction: Direction) {
+        self.settle();
+        self.position = match direction {
+            Direction::Opening => 255,
+            Direction::Closing => 0,
+        };
+    }
+
     /// Brings `position` up to date with whatever relay has been energized
     /// since the last state change, and releases both relays.
     fn settle(&mut self) {
-        let State::Running(direction, start) = self.state else {
+        if self.state == State::Idle {
             return;
-        };
+        }
+        let now = Instant::now();
+        self.position = self.estimated_position(now);
 
         let Ok(()) = self.open_pin.set_low();
         let Ok(()) = self.close_pin.set_low();
-        let now = Instant::now();
         self.state = State::Idle;
         self.stopped_at = Some(now);
-
-        let full = self.full_duration(direction).as_millis().max(1);
-        let travelled = ((now - start).as_millis() * 255 / full).min(255) as u8;
-        self.position = match direction {
-            Direction::Opening => self.position.saturating_add(travelled),
-            Direction::Closing => self.position.saturating_sub(travelled),
-        };
     }
 
     pub(crate) fn start(&mut self, direction: Direction) {
@@ -265,6 +303,26 @@ mod tests {
         assert!(!log.is_high("open") && log.is_high("close"));
         m.stop();
         assert!(!log.is_high("open") && !log.is_high("close"));
+    }
+
+    #[test]
+    fn end_zone_and_end_stop_correct_the_estimate() {
+        let clock = sim::reset_clock();
+        let log = PinLog::new();
+        let mut m = motor(&log, 0);
+
+        m.start(Direction::Opening);
+        clock.advance(Duration::from_secs(7)); // 70 % of the 10 s open time
+        assert!(!m.in_end_zone(Direction::Opening, 20, Instant::now()));
+        clock.advance(Duration::from_secs(1)); // 80 %
+        assert!(m.in_end_zone(Direction::Opening, 20, Instant::now()));
+        assert_eq!(m.estimated_position(Instant::now()), 204);
+
+        // The real leaf was a bit faster: the end stop says it's open.
+        m.reached_end(Direction::Opening);
+        assert_eq!(m.position(), 255);
+        assert!(!log.any_high());
+        assert_eq!(m.ready_at(), Instant::now() + Duration::from_millis(500));
     }
 
     #[test]

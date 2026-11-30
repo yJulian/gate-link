@@ -16,6 +16,11 @@ ESP32-S3 firmware for a two-leaf gate controller, exposed to [Home Assistant](ht
   the next open/close movement ignores both barriers, then it turns itself
   off again
 - Warning light that blinks while the gate moves and while the bypass is on
+- Motor current monitoring with one clamp-on current transformer per leaf:
+  a leaf stops as soon as it is against its end stop, and its position is
+  corrected to that end; a rise anywhere else is an obstacle, and the gate
+  stops and backs off briefly. Currents and obstacles show up in Home
+  Assistant
 - Gate leaf position and wind-lock state persisted to flash, so a power
   loss doesn't lose track of where the gate was
 - First-boot provisioning: the device opens its own Wi-Fi hotspot with an
@@ -40,9 +45,38 @@ the top of `main()` in `src/bin/main.rs`; leaf timing lives in
 | IN5 light barrier 1           | 11   |
 | IN6 light barrier 2           | 12   |
 | IN7 light barrier bypass      | 13   |
+| Leaf A / B motor current clamp (ADC1) | 1 / 2 |
 
 All inputs are active-low with an internal pull-up. Each leaf runs 15s per
 direction by default, with leaf A opening first and leaf B closing first.
+
+### Motor current clamps
+
+One SCT-013-005 (5 A → 1 V RMS, voltage output) per leaf, clamped around
+the motor's **common** wire, which carries its current in both directions.
+Each clamp is biased to mid-range of the ADC and low-pass filtered:
+
+```text
+  3V3 ──[10k]──┬──[10k]── GND      bias 1.65 V
+               └──[10µF]── GND
+  clamp sleeve ─ bias
+  clamp tip ─────[1k]──┬───── GPIO1 (leaf A) / GPIO2 (leaf B)
+                       └─[470nF]── GND
+```
+
+The firmware samples both at 500 Hz and works on the RMS current of every
+100 ms. Each leaf's running current is learned while it moves; a rise of
+40 % for 0.4 s trips (the start-up inrush is ignored for 1.5 s). In the
+last 20 % of the travel a trip is the end stop: the leaf stops and its
+position is set to that end. Before that, it is an obstacle: both leaves
+stop, then back off for up to 2 s, in the order that undoes the movement
+(not while the wind lock holds the gate open). All thresholds are in
+`src/physical/gate_config.rs` (`CURRENT_LIMITS`; `None` turns it off).
+
+A clamp that reads current while its motor is off (no bias circuit, a
+floating pin) is not trusted: that leaf runs on time alone, as before. So
+a board without the clamp circuit behaves exactly like one without
+current monitoring.
 
 ## Building
 
@@ -56,6 +90,7 @@ cargo build --release              # what CI builds
 cargo fmt --all -- --check
 cargo clippy --all-features --workspace -- -D warnings
 cargo test-core                    # host unit tests (gate-core, app-core, MQTT client)
+emu/run.sh                         # the built image in esp-emu (see emu/README.md)
 cargo run                          # builds, flashes and opens a serial monitor via espflash
 ```
 
@@ -75,7 +110,7 @@ cargo run                          # builds, flashes and opens a serial monitor 
 ## Home Assistant integration
 
 On connecting to the broker, the device publishes retained MQTT Discovery
-configs for four entities:
+configs for these entities:
 
 | Entity                                               | Type          | Notes                                              |
 |------------------------------------------------------|---------------|----------------------------------------------------|
@@ -83,6 +118,8 @@ configs for four entities:
 | Wind Monitor Input (`mqtt_gate_wind`)                | Binary sensor | on while the wind lock is engaged                  |
 | Light Barrier Bypass (`mqtt_gate_barrier_bypass`)    | Switch        | ignore the light barriers for the next movement    |
 | Reset Windmonitor (`mqtt_gate_reset_anemometer`)     | Button        | clears the wind lock                               |
+| Obstacle (`mqtt_gate_obstacle`)                      | Binary sensor | the motor current stopped the last movement; off with the next |
+| Motor Current Leaf A / B (`mqtt_gate_current_a/_b`)  | Sensor (A)    | once a second while a motor runs, 0 when both stop |
 
 No manual entity configuration in Home Assistant is required — they appear
 automatically once the device connects.

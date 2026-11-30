@@ -7,7 +7,7 @@ timestamps. They also go through provisioning and talk MQTT to a real
 broker. CI runs them in the `emulator-tests` job.
 
 ```sh
-emu/run.sh            # build, merge the flash image, run everything (~1 min)
+emu/run.sh            # build, merge the flash image, run everything (~1.5 min)
 emu/run.sh -v test_gate                                   # GPIO scenarios only (~15 s)
 emu/run.sh -v test_gate.TestGate.test_open_position_survives_reset
 ```
@@ -40,6 +40,19 @@ control is shown to work without Wi-Fi/MQTT. It covers:
 - MQTT `OPEN`/`STOP` reaching the relays, a local press reaching the broker,
   and the bypass switch over MQTT
 - holding BOOT 5 s at boot erases the config, persistently
+- motor currents (about 1 A while running) and the obstacle flag reaching
+  the broker
+
+`test_current.py` covers motor current monitoring through the real ADC
+path. `MotorWorld` (in `gate_emu.py`) models both leaves: each moves while
+its relay is on, at a *real* speed that can differ from the configured run
+time. Their clamps' 50 Hz output (inrush, running and stall current) goes
+into GPIO1/2 as `AnalogWave`s:
+
+- an end stop seen by current stops each leaf early
+- an obstacle stops both leaves, which then back off in leaf order
+- a clamp reading current with the motor off is ignored, and the leaves
+  run on time
 
 After **every** test the relay invariants are checked: a leaf's open and
 close relays are never on together, and the reverse pause is respected.
@@ -57,6 +70,10 @@ protobuf dependency):
   released (high) at start, as on a board with nothing pressed.
 - **GpioClaim.watch_pins:** GPIO15–18 (relays) and 21 (lamp). Every edge
   arrives with its exact emulated time.
+- **AnalogClaim:** GPIO1/2 (current clamps). `Emulator.before_step` sends
+  each step's voltages (`AnalogWave`) right before that step is granted.
+  The socket is `TCP_NODELAY`: with several small messages per step,
+  Nagle plus delayed ACK otherwise costs ~20 ms per step.
 - `--control-tcp`: `reset` reboots the chip with its flash as the firmware
   left it; `read-region` saves the provisioned flash for later tests.
 - `--net user,net=10.0.2.0/24`: the gateway `10.0.2.1` is host loopback,
