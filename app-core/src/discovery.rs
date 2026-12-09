@@ -1,7 +1,7 @@
 //! Home Assistant MQTT Discovery configs, so the gate, its wind-lock sensor,
 //! the wind-lock-reset button, the light barrier bypass switch, the obstacle
-//! sensor and the two motor currents show up as entities without manual
-//! YAML.
+//! sensor, the two motor currents and the spare outputs show up as entities
+//! without manual YAML.
 //!
 //! <https://www.home-assistant.io/integrations/mqtt/#mqtt-discovery>
 
@@ -87,7 +87,8 @@ fn json(config: &impl Serialize) -> Vec<u8> {
 
 /// Every discovery `(topic, payload)` to publish retained: the gate cover,
 /// the wind-lock sensor, the barrier bypass switch, the wind-lock reset
-/// button, the obstacle sensor, both motor currents, and an empty payload
+/// button, the obstacle sensor, both motor currents, the spare outputs, and
+/// an empty payload
 /// that removes the retired spare-input sensor.
 /// `sw_version` is shown as the device's firmware version in HA.
 pub fn configs(sw_version: &'static str) -> Vec<(&'static str, Vec<u8>)> {
@@ -95,7 +96,7 @@ pub fn configs(sw_version: &'static str) -> Vec<(&'static str, Vec<u8>)> {
         identifiers: [NODE_ID],
         name: "Gate",
         manufacturer: "mqtt_gate",
-        model: "ESP32-S3 Gate Controller",
+        model: "gate-link (ESP32-C3)",
         sw_version,
     };
 
@@ -180,7 +181,28 @@ pub fn configs(sw_version: &'static str) -> Vec<(&'static str, Vec<u8>)> {
         CURRENT_B_STATE_TOPIC,
     );
 
-    alloc::vec![
+    // The spare triac outputs SSR2..SSR4.
+    const OUTPUT_NAMES: [&str; 3] = ["Output 2", "Output 3", "Output 4"];
+    const OUTPUT_IDS: [&str; 3] = [
+        "mqtt_gate_output2",
+        "mqtt_gate_output3",
+        "mqtt_gate_output4",
+    ];
+    let outputs = Output::ALL.map(|output| {
+        let i = output.index();
+        let config = SwitchConfig {
+            name: OUTPUT_NAMES[i],
+            unique_id: OUTPUT_IDS[i],
+            command_topic: OUTPUT_COMMAND_TOPICS[i],
+            state_topic: OUTPUT_STATE_TOPICS[i],
+            payload_on: ON_PAYLOAD,
+            payload_off: OFF_PAYLOAD,
+            device,
+        };
+        (OUTPUT_CONFIG_TOPICS[i], json(&config))
+    });
+
+    let mut configs = alloc::vec![
         (COVER_CONFIG_TOPIC, json(&cover)),
         (WIND_CONFIG_TOPIC, json(&wind)),
         // An empty retained config removes the old spare-input entity from HA.
@@ -190,7 +212,9 @@ pub fn configs(sw_version: &'static str) -> Vec<(&'static str, Vec<u8>)> {
         (OBSTACLE_CONFIG_TOPIC, json(&obstacle)),
         (CURRENT_A_CONFIG_TOPIC, json(&current_a)),
         (CURRENT_B_CONFIG_TOPIC, json(&current_b)),
-    ]
+    ];
+    configs.extend(outputs);
+    configs
 }
 
 #[cfg(test)]

@@ -9,11 +9,12 @@
 //! preserved - which matters for overlapping leaves that must close in a
 //! fixed order.
 //!
-//! Which GPIO pins drive leaf A and leaf B is set in `src/bin/main.rs`; the
-//! logic using these values lives (unit-tested) in the `gate-core` crate.
+//! Which relays drive leaf A and leaf B is the board's (`physical::board`);
+//! the logic using these values lives (unit-tested) in the `gate-core`
+//! crate.
 
 use embassy_time::Duration;
-use gate_core::{CurrentLimits, LeafTiming};
+use gate_core::{CurrentLimits, Direction, LeafTiming};
 
 /// Leaf A: opens first, closes second.
 pub const LEAF_A: LeafTiming = LeafTiming {
@@ -40,12 +41,24 @@ pub const END_STOP_OVERRUN: Duration = Duration::from_secs(1);
 /// from an instant reversal under load.
 pub const REVERSE_PAUSE: Duration = Duration::from_millis(1000);
 
+/// Which way a motor runs while its direction relay is energized (on the
+/// DIR2 terminal, J7.2/J8.2); the other way is DIR1 (J7.1/J8.1), the
+/// relay's rest contact. Wire the motors to match: here the close winding
+/// to DIR2, the open winding to DIR1, the common wire to COM.
+pub const DIRECTION_RELAY_ENERGIZED_FOR: Direction = Direction::Closing;
+
+/// The gap between switching a motor's power relay and its direction relay
+/// (either way round), so the direction relay never switches under load:
+/// the G5Q relays take up to 10 ms to operate and 5 ms to release, and an
+/// arc dies at the next zero crossing (10 ms at 50 Hz) - with margin.
+pub const RELAY_SETTLE: Duration = Duration::from_millis(100);
+
 /// The warning light is on for this long, then off for this long, while
 /// blinking.
 pub const WARNING_LIGHT_HALF_PERIOD: Duration = Duration::from_millis(500);
 
-/// Motor current monitoring with one clamp-on current transformer per leaf
-/// (around the motor's common wire), see `physical::current` for the wiring.
+/// Motor current monitoring with one hall-effect current sensor per leaf
+/// (in the motor's common wire), see `physical::current`.
 /// A sustained rise in current near the end of the travel is the end stop:
 /// the leaf stops there and its position is corrected; anywhere else it is
 /// an obstacle: both leaves stop and back off. `None` runs on time alone.
@@ -59,8 +72,9 @@ pub const WARNING_LIGHT_HALF_PERIOD: Duration = Duration::from_millis(500);
 /// A/B" sensors in Home Assistant during a few runs to check them: running
 /// current, the peak at the end stop, and how long the inrush lasts.
 pub const CURRENT_LIMITS: Option<CurrentLimits> = Some(CurrentLimits {
-    // SCT-013-005: 5 A primary -> 1 V RMS output.
-    ma_per_volt: 5000,
+    // ACS724-20AB at 5 V: 100 mV/A, halved by the 10k/10k divider to the
+    // ADC: 50 mV/A.
+    ma_per_volt: 20_000,
     inrush_blanking: Duration::from_millis(1500),
     rise_percent: 140,
     min_trip_ma: 400,
@@ -72,11 +86,13 @@ pub const CURRENT_LIMITS: Option<CurrentLimits> = Some(CurrentLimits {
     max_end_zone_percent: 60,
     end_search_percent: 25,
     obstacle_reverse: Duration::from_secs(2),
-    idle_max_ma: 150,
+    // Above the ADC noise (a few mV RMS, at 50 mV/A some 100 mA): check
+    // what the sensors read with the motors off in Home Assistant.
+    idle_max_ma: 250,
     idle_fault_after: Duration::from_secs(2),
 });
 
-/// Clamp sampling: every `CURRENT_SAMPLE_PERIOD` both clamps are read once,
+/// Current sampling: every `CURRENT_SAMPLE_PERIOD` both sensors are read once,
 /// and every `CURRENT_RMS_WINDOW` (5 mains periods at 50 Hz) of samples
 /// makes one RMS value. 500 Hz puts 10 evenly spaced samples into every
 /// 50 Hz period, which gives the RMS of the fundamental exactly (any phase).
@@ -85,7 +101,7 @@ pub const CURRENT_RMS_WINDOW: Duration = Duration::from_millis(100);
 pub const CURRENT_WINDOW: u32 =
     (CURRENT_RMS_WINDOW.as_ticks() / CURRENT_SAMPLE_PERIOD.as_ticks()) as u32;
 /// With both motors off, only one window is measured per this pause plus
-/// the window (for the clamp self-check), so the CPU can sleep. A motor
+/// the window (for the sensor self-check), so the CPU can sleep. A motor
 /// start is noticed this much later at most - well within the inrush
 /// blanking, during which the current is ignored anyway.
 pub const CURRENT_IDLE_PAUSE: Duration = Duration::from_millis(900);

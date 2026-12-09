@@ -8,6 +8,7 @@ use embassy_time::Duration;
 
 use super::*;
 use crate::motor::LeafTiming;
+use crate::relays::OpenClose;
 use crate::sim::{self, MockPin, PinLog, off, on};
 use crate::warning_light;
 
@@ -49,18 +50,16 @@ pub(super) fn gate<'c>(
     a_position: u8,
     b_position: u8,
     wind_locked: bool,
-) -> Gate<'c, MockPin> {
+) -> Gate<'c, OpenClose<MockPin>> {
     let a = Motor::new(
-        log.pin(A_OPEN),
-        log.pin(A_CLOSE),
+        OpenClose::new(log.pin(A_OPEN), log.pin(A_CLOSE)),
         LEAF_A,
         OVERRUN,
         REVERSE_PAUSE,
         a_position,
     );
     let b = Motor::new(
-        log.pin(B_OPEN),
-        log.pin(B_CLOSE),
+        OpenClose::new(log.pin(B_OPEN), log.pin(B_CLOSE)),
         LEAF_B,
         OVERRUN,
         REVERSE_PAUSE,
@@ -490,16 +489,14 @@ fn wind_lock_reset_mid_travel_is_announced_right_away() {
     let log = PinLog::new();
     let controls = Controls::new();
     let a = Motor::new(
-        log.pin(A_OPEN),
-        log.pin(A_CLOSE),
+        OpenClose::new(log.pin(A_OPEN), log.pin(A_CLOSE)),
         LEAF_A,
         OVERRUN,
         REVERSE_PAUSE,
         CLOSED,
     );
     let b = Motor::new(
-        log.pin(B_OPEN),
-        log.pin(B_CLOSE),
+        OpenClose::new(log.pin(B_OPEN), log.pin(B_CLOSE)),
         LEAF_B,
         OVERRUN,
         REVERSE_PAUSE,
@@ -694,16 +691,14 @@ fn state_is_announced_at_boot_on_start_and_after_settling() {
     let controls = Controls::new();
     NOTIFICATIONS.store(0, Ordering::Relaxed);
     let a = Motor::new(
-        log.pin(A_OPEN),
-        log.pin(A_CLOSE),
+        OpenClose::new(log.pin(A_OPEN), log.pin(A_CLOSE)),
         LEAF_A,
         OVERRUN,
         REVERSE_PAUSE,
         CLOSED,
     );
     let b = Motor::new(
-        log.pin(B_OPEN),
-        log.pin(B_CLOSE),
+        OpenClose::new(log.pin(B_OPEN), log.pin(B_CLOSE)),
         LEAF_B,
         OVERRUN,
         REVERSE_PAUSE,

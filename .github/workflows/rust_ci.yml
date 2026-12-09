@@ -33,11 +33,13 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+      # The pinned `esp` channel (rust-toolchain.toml) is espup's Xtensa
+      # install; the ESP32-C3 (RISC-V) builds on it via build-std.
       - name: Setup Rust
         uses: esp-rs/xtensa-toolchain@v1.5
         with:
           default: true
-          buildtargets: esp32s3
+          buildtargets: all
           ldproxy: false
       - name: Enable caching
         uses: Swatinem/rust-cache@v2
@@ -58,11 +60,13 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+      # The pinned `esp` channel (rust-toolchain.toml) is espup's Xtensa
+      # install; the ESP32-C3 (RISC-V) builds on it via build-std.
       - name: Setup Rust
         uses: esp-rs/xtensa-toolchain@v1.5
         with:
           default: true
-          buildtargets: esp32s3
+          buildtargets: all
           ldproxy: false
       - name: Enable caching
         uses: Swatinem/rust-cache@v2

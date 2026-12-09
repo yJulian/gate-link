@@ -148,7 +148,10 @@ for (const [label, speed] of SPEEDS) {
 }
 $("reset").onclick = () => send({cmd: "sim", reset: true});
 
-const RELAYS = [["A_OPEN", "A auf", "open"], ["A_CLOSE", "A zu", "close"], ["B_OPEN", "B auf", "open"], ["B_CLOSE", "B zu", "close"]];
+const RELAYS = [["A_OPEN", "A auf", "open"], ["A_CLOSE", "A zu", "close"], ["B_OPEN", "B auf", "open"], ["B_CLOSE", "B zu", "close"],
+                ["A_PWR", "K1 A Strom", "open"], ["A_DIR", "K2 A Richtung", "close"],
+                ["B_PWR", "K3 B Strom", "open"], ["B_DIR", "K4 B Richtung", "close"],
+                ["SSR2", "SSR2", "lamp"], ["SSR3", "SSR3", "lamp"], ["SSR4", "SSR4", "lamp"]];
 for (const [key, label] of RELAYS) {
   $("relays").insertAdjacentHTML("beforeend", `<span class="led" id="led_${key}"><i></i>${label}</span>`);
 }
@@ -189,8 +192,8 @@ function buildLeaves() {
         <div class="bar"><div id="bar${name}"></div></div>
         <label>Stellung (von Hand) <input type="range" id="pos${name}" min="0" max="100" step="1"></label>
         <label>Echte Laufzeit [s] <input type="number" id="travel${name}" min="1" max="60" step="0.5"></label>
-        <label>Clamp <select id="clamp${name}">
-          <option value="ok">ok</option><option value="missing">nicht gesteckt</option>
+        <label>Stromsensor <select id="clamp${name}">
+          <option value="ok">ok</option><option value="missing">kein Signal</option>
           <option value="faulty">defekt (1 A bei Motor aus)</option></select></label>
         <button id="obstacle${name}">Hindernis in den Weg stellen</button>
       </div>`);
@@ -214,7 +217,9 @@ function buildMqtt() {
   $("mqttSection").hidden = false;
   $("mqttPort").textContent = `Broker 127.0.0.1:${meta.mqtt_port} – z. B. für MQTT Explorer`;
   const buttons = [["open", "Öffnen"], ["close", "Schließen"], ["stop", "Stopp"],
-                   ["bypass_on", "Bypass an"], ["bypass_off", "Bypass aus"], ["reset_wind", "Wind-Reset"]];
+                   ["bypass_on", "Bypass an"], ["bypass_off", "Bypass aus"], ["reset_wind", "Wind-Reset"],
+                   ["out2_on", "SSR2 an"], ["out2_off", "SSR2 aus"], ["out3_on", "SSR3 an"],
+                   ["out3_off", "SSR3 aus"], ["out4_on", "SSR4 an"], ["out4_off", "SSR4 aus"]];
   for (const [name, label] of buttons) {
     const b = document.createElement("button"); b.textContent = label;
     b.onclick = () => send({cmd: "mqtt", name});

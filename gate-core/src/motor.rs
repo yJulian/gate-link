@@ -1,7 +1,6 @@
-use core::convert::Infallible;
-
 use embassy_time::{Duration, Instant};
-use embedded_hal::digital::OutputPin;
+
+use crate::relays::MotorRelays;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Direction {
@@ -81,14 +80,13 @@ pub(crate) enum Learned {
     Implausible,
 }
 
-/// One gate leaf driven by an open relay and a close relay. There is no
+/// One gate leaf, its motor switched by [`MotorRelays`]. There is no
 /// position sensor: the position is a time-based estimate derived from how
-/// long each relay was energized.
+/// long the motor was energized in each direction.
 ///
 /// * `position` = 0..255, 0 = closed, 255 = open
-pub struct Motor<P> {
-    open_pin: P,
-    close_pin: P,
+pub struct Motor<R> {
+    relays: R,
     position: u8,
     timing: LeafTiming,
     /// Extra run time added to every movement, so the leaf reliably reaches
@@ -113,20 +111,17 @@ pub struct Motor<P> {
     drift: u8,
 }
 
-impl<P: OutputPin<Error = Infallible>> Motor<P> {
+impl<R: MotorRelays> Motor<R> {
+    /// `relays` must be released already (their constructors do that).
     pub fn new(
-        mut open_pin: P,
-        mut close_pin: P,
+        relays: R,
         timing: LeafTiming,
         end_stop_overrun: Duration,
         reverse_pause: Duration,
         initial_position: u8,
     ) -> Self {
-        let Ok(()) = open_pin.set_low();
-        let Ok(()) = close_pin.set_low();
         Motor {
-            open_pin,
-            close_pin,
+            relays,
             position: initial_position,
             timing,
             end_stop_overrun,
@@ -344,27 +339,18 @@ impl<P: OutputPin<Error = Infallible>> Motor<P> {
             self.drift = drift.min(255) as u8;
         }
 
-        let Ok(()) = self.open_pin.set_low();
-        let Ok(()) = self.close_pin.set_low();
+        self.relays.off(now);
         self.state = State::Idle;
         self.stopped_at = Some(now);
     }
 
-    pub(crate) fn start(&mut self, direction: Direction) {
+    /// Energizes the motor in `direction` - if its relays allow it yet:
+    /// otherwise `Err(at)`, when to try again (they're getting ready).
+    pub(crate) fn try_start(&mut self, direction: Direction) -> Result<(), Instant> {
         // From idle this changes nothing; a running motor is settled first,
         // which also means it's no longer at a confirmed end.
         self.settle(Instant::now(), Stop::Interrupted);
-        // Release the opposite relay before energizing this one.
-        let Ok(()) = match direction {
-            Direction::Opening => self
-                .close_pin
-                .set_low()
-                .and_then(|()| self.open_pin.set_high()),
-            Direction::Closing => self
-                .open_pin
-                .set_low()
-                .and_then(|()| self.close_pin.set_high()),
-        };
+        self.relays.try_run(direction, Instant::now())?;
         let opposite_end = match direction {
             Direction::Opening => 0,
             Direction::Closing => 255,
@@ -374,6 +360,22 @@ impl<P: OutputPin<Error = Infallible>> Motor<P> {
             since: Instant::now(),
             from_confirmed_end: self.at_confirmed_end && self.position == opposite_end,
         };
+        Ok(())
+    }
+
+    /// When the relays have something to tidy up while the motor is idle.
+    pub(crate) fn tidy_at(&self) -> Option<Instant> {
+        match self.state {
+            State::Idle => self.relays.tidy_at(),
+            State::Running { .. } => None,
+        }
+    }
+
+    /// Tidies up the idle relays (see [`MotorRelays::tidy`]).
+    pub(crate) fn tidy(&mut self) {
+        if self.state == State::Idle {
+            self.relays.tidy(Instant::now());
+        }
     }
 
     /// Stops the leaf before its time was up (a command, a light barrier,
@@ -412,6 +414,7 @@ enum Stop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relays::OpenClose;
     use crate::sim::{self, MockPin, PinLog};
 
     const TIMING: LeafTiming = LeafTiming {
@@ -421,10 +424,18 @@ mod tests {
         close_duration: Duration::from_secs(20),
     };
 
-    fn motor(log: &PinLog, position: u8) -> Motor<MockPin> {
+    type TestMotor = Motor<OpenClose<MockPin>>;
+
+    impl TestMotor {
+        /// Relays that switch directly always allow it.
+        fn start(&mut self, direction: Direction) {
+            self.try_start(direction).unwrap();
+        }
+    }
+
+    fn motor(log: &PinLog, position: u8) -> TestMotor {
         Motor::new(
-            log.pin("open"),
-            log.pin("close"),
+            OpenClose::new(log.pin("open"), log.pin("close")),
             TIMING,
             Duration::from_secs(1),
             Duration::from_millis(500),
@@ -524,8 +535,7 @@ mod tests {
         let clock = sim::reset_clock();
         let log = PinLog::new();
         let mut m = motor(&log, 0); // open 10 s, close 20 s, nothing learned
-        let in_zone =
-            |m: &Motor<MockPin>| m.in_end_zone(Direction::Opening, 20, 60, Instant::now());
+        let in_zone = |m: &TestMotor| m.in_end_zone(Direction::Opening, 20, 60, Instant::now());
 
         m.start(Direction::Opening);
         clock.advance(secs(3)); // 76 by the estimate: 30 %

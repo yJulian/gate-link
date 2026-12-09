@@ -1,33 +1,23 @@
-//! Motor current measurement: one clamp-on current transformer per leaf,
+//! Motor current measurement: one hall-effect current sensor per leaf,
 //! read with ADC1, turned into an RMS current every window and handed to
 //! the gate (see `gate_core::current` for what the gate does with it).
 //!
-//! Wiring, per leaf (SCT-013-005, 5 A -> 1 V RMS, burden built in; GPIO1 =
-//! leaf A, GPIO2 = leaf B):
+//! On the gate-link board (per motor, M1 = leaf A on GPIO0, M2 = leaf B on
+//! GPIO1): an ACS724-20AB (U15/U16, 5 V, ±20 A, 100 mV/A around 2.5 V) in
+//! the motor's **common** wire - the one that carries the current in both
+//! directions - then a 10k/10k divider and 10 nF to the ADC: 1.25 V
+//! ± 50 mV/A, within the ADC's 11 dB range up to well over 20 A peak.
+//! The RMS is taken around each window's own mean, so the exact zero
+//! point (it follows the 5 V rail) doesn't matter.
 //!
-//! ```text
-//!   3V3 ──[10k]──┬──[10k]── GND      bias: 1.65 V, mid-range of the ADC
-//!                ├──[10µF]── GND
-//!                │
-//!   clamp sleeve ┘
-//!   clamp tip ─────[1k]──┬────── GPIO1 / GPIO2 (ADC1)
-//!                        └─[470nF]── GND     (anti-alias, ~340 Hz: -1 % at 50 Hz)
-//! ```
-//!
-//! The clamp goes around the motor's **common** wire, the one that carries
-//! the current in both directions (the open and close wires each only carry
-//! one direction, and with a capacitor-run motor not even all of it). At
-//! 5 A the output swings 1.65 V ± 1.41 V, within the ADC's 11 dB range; a
-//! stalled 230 V gate motor usually stays well below that.
-//!
-//! The firmware self-checks each clamp: one that reads current while its
-//! motor is off (no bias circuit fitted, a floating pin) is ignored from
-//! then on, and that leaf runs on time alone, as without monitoring.
+//! The firmware self-checks each sensor: one that reads current while its
+//! motor is off is ignored from then on, and that leaf runs on time alone,
+//! as without monitoring.
 
 use embassy_time::{Instant, Ticker, Timer};
 use esp_hal::Blocking;
-use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcPin};
-use esp_hal::peripherals::{ADC1, GPIO1, GPIO2};
+use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcChannel, AdcPin};
+use esp_hal::peripherals::{ADC1, GPIO0, GPIO1};
 use gate_core::{Leaf, RmsWindow, SensorCheck};
 use log::warn;
 
@@ -37,13 +27,27 @@ use crate::physical::gate_config::{
     CURRENT_WINDOW,
 };
 
-pub type ClampPin<P> = AdcPin<P, ADC1<'static>, AdcCalCurve<ADC1<'static>>>;
+pub type SensorPin<P> = AdcPin<P, ADC1<'static>, AdcCalCurve<ADC1<'static>>>;
+
+/// One calibrated reading, in mV.
+fn read<P: AdcChannel>(
+    adc: &mut Adc<'static, ADC1<'static>, Blocking>,
+    pin: &mut SensorPin<P>,
+) -> u16 {
+    loop {
+        match adc.read_oneshot(pin) {
+            Ok(mv) => return mv,
+            Err(nb::Error::WouldBlock) => {}
+            Err(nb::Error::Other(())) => return 0,
+        }
+    }
+}
 
 #[embassy_executor::task]
 pub async fn task(
     mut adc: Adc<'static, ADC1<'static>, Blocking>,
-    mut clamp_a: ClampPin<GPIO1<'static>>,
-    mut clamp_b: ClampPin<GPIO2<'static>>,
+    mut sensor_a: SensorPin<GPIO0<'static>>,
+    mut sensor_b: SensorPin<GPIO1<'static>>,
 ) {
     let Some(limits) = CURRENT_LIMITS else {
         return;
@@ -56,9 +60,8 @@ pub async fn task(
     let mut was_running = false;
 
     loop {
-        // Calibrated readings, in mV.
-        windows[0].add(adc.read_blocking(&mut clamp_a));
-        windows[1].add(adc.read_blocking(&mut clamp_b));
+        windows[0].add(read(&mut adc, &mut sensor_a));
+        windows[1].add(read(&mut adc, &mut sensor_b));
 
         if windows[0].len() >= CURRENT_WINDOW {
             let now = Instant::now();
@@ -69,7 +72,7 @@ pub async fn task(
                     gate::current_sample(leaf, ma);
                 } else if trusted {
                     warn!(
-                        "Leaf {leaf:?}: current clamp reads {ma} mA with the motor off - \
+                        "Leaf {leaf:?}: current sensor reads {ma} mA with the motor off - \
                          ignoring it, the leaf runs on time alone"
                     );
                 }

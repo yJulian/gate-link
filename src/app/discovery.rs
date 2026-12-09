@@ -2,8 +2,9 @@
 //! `app_core::discovery`) so the gate's entities show up without manual YAML.
 //!
 //! Configs are published retained, and - together with the current gate,
-//! wind-lock and barrier-bypass state - republished after every broker
-//! (re)connect, since anything published while offline may have been dropped.
+//! wind-lock, barrier-bypass and spare output state - republished after
+//! every broker (re)connect, since anything published while offline may
+//! have been dropped.
 
 use mqtt_async_embedded::packet::QoS;
 
@@ -22,5 +23,6 @@ pub async fn task() -> ! {
         mqtt_client::wait_connected().await;
         publish_all();
         physical::gate::publish_state();
+        physical::outputs::publish_state();
     }
 }

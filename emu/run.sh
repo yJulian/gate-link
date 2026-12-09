@@ -8,11 +8,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-if ! command -v xtensa-esp32s3-elf-gcc >/dev/null && [ -f "$HOME/export-esp.sh" ]; then
-    # shellcheck disable=SC1091
-    . "$HOME/export-esp.sh"
-fi
-
 emu_version=$(esp-emu --version 2>/dev/null | awk '/^esp-emu/ {print $2}')
 if [ -z "$emu_version" ] || [ "$(printf '%s\n' 1.3.0 "$emu_version" | sort -V | head -n1)" != 1.3.0 ]; then
     echo "need esp-emu >= 1.3.0 (found: ${emu_version:-none})" >&2
@@ -21,8 +16,8 @@ fi
 
 cargo build --release
 mkdir -p target/emu
-espflash save-image --chip esp32s3 --merge --partition-table partitions.csv \
-    target/xtensa-esp32s3-none-elf/release/mqtt_gate target/emu/flash.bin
+espflash save-image --chip esp32c3 --merge --partition-table partitions.csv \
+    target/riscv32imc-unknown-none-elf/release/mqtt_gate target/emu/flash.bin
 
 if [ "${1:-}" = "--build-only" ]; then
     exit 0

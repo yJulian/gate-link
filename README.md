@@ -1,8 +1,8 @@
 # Gate Link
 
-ESP32-S3 firmware for a two-leaf gate controller, exposed to [Home Assistant](https://www.home-assistant.io/) over MQTT with [MQTT Discovery](https://www.home-assistant.io/integrations/mqtt/#mqtt-discovery). No manual YAML entity setup needed.
+Firmware for the gate-link board (ESP32-C3, `pcb/`): a two-leaf gate controller, exposed to [Home Assistant](https://www.home-assistant.io/) over MQTT with [MQTT Discovery](https://www.home-assistant.io/integrations/mqtt/#mqtt-discovery). No manual YAML entity setup needed.
 
-`no_std` Rust on the [Embassy](https://embassy.dev/) async executor (via `esp-rtos`), targeting `xtensa-esp32s3-none-elf`.
+`no_std` Rust on the [Embassy](https://embassy.dev/) async executor (via `esp-rtos`), targeting `riscv32imc-unknown-none-elf`.
 
 ## Features
 
@@ -16,7 +16,8 @@ ESP32-S3 firmware for a two-leaf gate controller, exposed to [Home Assistant](ht
   the next open/close movement ignores both barriers, then it turns itself
   off again
 - Warning light that blinks while the gate moves and while the bypass is on
-- Motor current monitoring with one clamp-on current transformer per leaf:
+- Three spare 230 V triac outputs, switched from Home Assistant
+- Motor current monitoring with one hall-effect current sensor per leaf:
   a leaf stops as soon as it is against its end stop, and its position is
   corrected to that end; a rise anywhere else is an obstacle, and the gate
   stops and backs off briefly. Currents and obstacles show up in Home
@@ -28,41 +29,72 @@ ESP32-S3 firmware for a two-leaf gate controller, exposed to [Home Assistant](ht
 
 ## Hardware / wiring
 
-GPIO assignments and input polarity are hardcoded in the wiring section at
-the top of `main()` in `src/bin/main.rs`; leaf timing lives in
-`src/physical/gate_config.rs`. Default pinout (ESP32-S3-DevKitC-1):
+The board is the gate-link PCB in `pcb/` (a git submodule; KiCad project in
+`pcb/boards/gate-link/`). Which expander pin is what is in
+`src/physical/board.rs`; leaf timing and the motor wiring in
+`src/physical/gate_config.rs`.
 
-| Signal                        | GPIO |
-|-------------------------------|------|
-| BOOT button (config reset)    | 0    |
-| Leaf A: open / close relay    | 15 / 16 |
-| Leaf B: open / close relay    | 17 / 18 |
-| Warning light (`LAMP_BLINK`)  | 21   |
-| IN1 local push button         | 7    |
-| IN2 radio remote              | 8    |
-| IN3 wind sensor (anemometer)  | 9    |
-| IN4 wind lock reset           | 10   |
-| IN5 light barrier 1           | 11   |
-| IN6 light barrier 2           | 12   |
-| IN7 light barrier bypass      | 13   |
-| Leaf A / B motor current clamp (ADC1) | 1 / 2 |
+ESP32-C3-WROOM-02:
 
-All inputs are active-low with an internal pull-up. Each leaf runs 15s per
-direction by default, with leaf A opening first and leaf B closing first.
+| Signal                                 | GPIO |
+|----------------------------------------|------|
+| I2C SDA / SCL (both expanders)         | 8 / 10 |
+| Input expander interrupt (`INT_IN`)    | 3    |
+| Motor 1 / 2 current (`M1/M2_ISENSE_ADC`, ADC1) | 0 / 1 |
+| BOOT button (SW2, config reset)        | 9    |
+| USB (log, flashing)                    | 18 / 19 |
 
-### Motor current clamps
+Output expander U14 (TCA9554, I2C address 0x21) - relays and triacs:
 
-One SCT-013-005 (5 A → 1 V RMS, voltage output) per leaf, clamped around
-the motor's **common** wire, which carries its current in both directions.
-Each clamp is biased to mid-range of the ADC and low-pass filtered:
+| Pin | Net         | Drives                                              |
+|-----|-------------|-----------------------------------------------------|
+| P0  | DRV_M1_PWR  | K1: power to motor 1 (leaf A)                       |
+| P1  | DRV_M1_DIR  | K2: motor 1 direction (rest: DIR1, energized: DIR2) |
+| P2  | DRV_M2_PWR  | K3: power to motor 2 (leaf B)                       |
+| P3  | DRV_M2_DIR  | K4: motor 2 direction                               |
+| P4  | DRV_SSR1    | SSR1 (J9): warning light                            |
+| P5–P7 | DRV_SSR2–4 | SSR2–SSR4 (J10–J12): spare outputs, MQTT switches  |
 
-```text
-  3V3 ──[10k]──┬──[10k]── GND      bias 1.65 V
-               └──[10µF]── GND
-  clamp sleeve ─ bias
-  clamp tip ─────[1k]──┬───── GPIO1 (leaf A) / GPIO2 (leaf B)
-                       └─[470nF]── GND
-```
+Input expander U5 (TCA9554, 0x20) - opto-isolated inputs (J4, J5, ≤ 24 V
+against IN_COM), active while current flows:
+
+| Pin | Input | Function                  |
+|-----|-------|---------------------------|
+| P0  | IN1   | local push button         |
+| P1  | IN2   | radio remote              |
+| P2  | IN3   | wind sensor (anemometer)  |
+| P3  | IN4   | wind lock reset           |
+| P4  | IN5   | light barrier 1           |
+| P5  | IN6   | light barrier 2           |
+| P6  | IN7   | light barrier bypass      |
+| P7  | IN8   | not used                  |
+
+Each leaf runs 15s per direction by default, with leaf A opening first and
+leaf B closing first.
+
+### Motors: power and direction relay
+
+Each motor (230 V, J7 / J8) gets mains through its power relay and then a
+changeover direction relay: DIR1 is its rest contact, DIR2 the energized
+one, COM the motor's common wire. By default the direction relay is
+energized for **closing**: wire the open winding to DIR1 and the close
+winding to DIR2 (or change `DIRECTION_RELAY_ENERGIZED_FOR`). The firmware
+never switches a direction relay under load: power off, 100 ms, direction,
+100 ms, power on (`RELAY_SETTLE`); the direction relay drops out again once
+the gate is idle. So closing starts 100 ms after the command's own delay.
+
+The expanders are not reset with the ESP32: the firmware takes the output
+expander over first thing after every reset (all off), and the panic
+handler switches everything off before it reboots. If the output expander
+can't be written, the firmware switches all its pins off the hard way and
+reboots; if the inputs can't be read for 50 ms, the light barriers count as
+broken.
+
+### Motor current sensors
+
+One ACS724-20AB (±20 A, 100 mV/A at 5 V) per motor, in its **common**
+wire, which carries its current in both directions; a 10k/10k divider
+brings that to 1.25 V ± 50 mV/A at the ADC.
 
 The firmware samples both at 500 Hz and works on the RMS current of every
 100 ms. Each leaf's running current is learned while it moves; a rise of
@@ -84,18 +116,19 @@ end zone use it instead of the configured time. So the durations in
 - Until a direction is learned, the end zone is 40 % wide, so a leaf
   faster than configured doesn't take its own end stop for an obstacle.
 - A leaf slower than configured looks for its end stop up to 25 % longer,
-  but only while its clamp delivers readings.
+  but only while its sensor delivers readings.
 
-A clamp that reads current while its motor is off (no bias circuit, a
-floating pin) is not trusted: that leaf runs on time alone, as before. So
-a board without the clamp circuit behaves exactly like one without
-current monitoring.
+A sensor that reads current while its motor is off (more than 250 mA) is
+not trusted: that leaf runs on time alone. Check the "Motor Current Leaf
+A/B" sensors with the motors off once the board is installed: the ADC's
+noise must stay well below that.
 
 ## Building
 
 The toolchain is pinned via `rust-toolchain.toml` to the `esp` channel,
-installed with [`espup`](https://github.com/esp-rs/espup). The target
-(`xtensa-esp32s3-none-elf`) and `build-std` are already configured in
+installed with [`espup`](https://github.com/esp-rs/espup) (its nightly
+compiler is what the code needs; it builds RISC-V too). The target
+(`riscv32imc-unknown-none-elf`) and `build-std` are already configured in
 `.cargo/config.toml`, so no extra flags are needed:
 
 ```sh
@@ -117,7 +150,7 @@ cargo run                          # builds, flashes and opens a serial monitor 
    password and MQTT broker host/port/credentials.
 3. Submitting the form persists the config to flash and reboots the device
    into station mode, where it joins your Wi-Fi and connects to the broker.
-4. To reprovision, hold the onboard **BOOT** button (GPIO0) for 5 seconds
+4. To reprovision, hold the board's **BOOT** button (SW2, GPIO9) for 5 seconds
    during boot — this erases the stored config and drops back into
    provisioning mode.
 
@@ -134,6 +167,7 @@ configs for these entities:
 | Reset Windmonitor (`mqtt_gate_reset_anemometer`)     | Button        | clears the wind lock                               |
 | Obstacle (`mqtt_gate_obstacle`)                      | Binary sensor | the motor current stopped the last movement; off with the next |
 | Motor Current Leaf A / B (`mqtt_gate_current_a/_b`)  | Sensor (A)    | once a second while a motor runs, 0 when both stop |
+| Output 2 / 3 / 4 (`mqtt_gate_output2/3/4`)           | Switch        | spare triac outputs SSR2–SSR4; off after a reboot  |
 
 No manual entity configuration in Home Assistant is required — they appear
 automatically once the device connects.

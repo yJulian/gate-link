@@ -1,9 +1,10 @@
 # Firmware tests in esp-emu
 
 Runs the **real firmware image** in [esp-emu](https://github.com/espressif/esp-emulator)
-(>= 1.3.0). The tests drive its GPIOs from Python (press buttons, break
-light barriers) and assert the exact relay sequence with emulated-time
-timestamps. They also go through provisioning and talk MQTT to a real
+(>= 1.3.0), as an ESP32-C3 on the gate-link board: Python plays the
+board's two I2C I/O expanders, so the tests press buttons and break light
+barriers on the input expander and assert the exact relay sequence the
+firmware writes to the output expander, with emulated-time timestamps. They also go through provisioning and talk MQTT to a real
 broker. CI runs them in the `emulator-tests` job.
 
 ```sh
@@ -28,15 +29,17 @@ works every input by hand:
 
 - **Inputs:** hold the buttons (push button, radio, wind sensor and reset,
   bypass, BOOT) as on the board; the light barriers toggle.
-- **The gate:** both leaves from above at their *real* position, the
-  relays, the warning light, the motor currents of the last 60 s and the
-  firmware log.
+- **The gate:** both leaves from above at their *real* position, what the
+  motors do and the power/direction relays (K1–K4) behind it, the warning
+  light and the spare outputs SSR2–4, the motor currents of the last 60 s
+  and the firmware log.
 - **The physical world, per leaf:** its real travel time, an obstacle in
-  its way, its clamp (ok / not plugged in / faulty), and moving it by hand.
+  its way, its current sensor (ok / no signal / faulty), and moving it by
+  hand.
 - **Time:** pause, ½× to 10× (the harness holds the emulator's clock),
   and a chip reset that keeps the flash.
 - **With `--mqtt`:** the broker traffic, and Open/Close/Stop/Bypass/Wind
-  reset sent the way Home Assistant does. The broker port (default 18830)
+  reset and the spare outputs sent the way Home Assistant does. The broker port (default 18830)
   is open on localhost, e.g. for MQTT Explorer.
 
 `--flash FILE` starts from that file if it exists and saves the flash
@@ -54,11 +57,16 @@ can show.
 `test_gate.py` boots a blank image, i.e. in provisioning mode, so local
 control is shown to work without Wi-Fi/MQTT. It covers:
 
-- the GPIO pin mapping and input polarity in `src/bin/main.rs`
-- debouncing on real GPIO reads (5 × 10 ms samples), and that a 30 ms spike
-  is not a press
+- the board wiring in `src/physical/board.rs`: which expander pin is which
+  input, relay and triac, and input polarity, through the real I2C driver
+- the input expander's interrupt waking the input task, and debouncing on
+  real reads (5 × 10 ms samples); a 30 ms spike is not a press
 - the task wiring for every input: push button, radio, wind sensor and
   reset, both light barriers, the bypass input, and the warning light
+- closing: direction relay, 100 ms, power; and back, the direction relay
+  dropping out once the gate is idle
+- a chip reset mid-movement: the expander keeps the motors running until
+  the new boot switches them off (within 100 ms)
 - persistence through the real `esp-storage` driver across a chip reset
 
 `test_network.py` covers:
@@ -68,24 +76,27 @@ control is shown to work without Wi-Fi/MQTT. It covers:
   connects to mosquitto on the host
 - HA discovery configs and state, retained
 - MQTT `OPEN`/`STOP` reaching the relays, a local press reaching the broker,
-  and the bypass switch over MQTT
+  the bypass switch and the spare outputs over MQTT
 - holding BOOT 5 s at boot erases the config, persistently
 - motor currents (about 1 A while running) and the obstacle flag reaching
   the broker
 
 `test_current.py` covers motor current monitoring through the real ADC
 path. `MotorWorld` (in `gate_emu.py`) models both leaves: each moves while
-its relay is on, at a *real* speed that can differ from the configured run
-time. Their clamps' 50 Hz output (inrush, running and stall current) goes
-into GPIO1/2 as `AnalogWave`s:
+its motor is powered, at a *real* speed that can differ from the
+configured run time. Their current sensors' 50 Hz output (inrush, running
+and stall current; 1.25 V ± 50 mV/A as after the board's divider) goes
+into GPIO0/1 as `AnalogWave`s:
 
 - an end stop seen by current stops each leaf early
 - an obstacle stops both leaves, which then back off in leaf order
-- a clamp reading current with the motor off is ignored, and the leaves
+- a sensor reading current with the motor off is ignored, and the leaves
   run on time
 
-After **every** test the relay invariants are checked: a leaf's open and
-close relays are never on together, and the reverse pause is respected.
+After **every** test the relay invariants are checked: a direction relay
+never switches while its power relay is closed or within 100 ms of it
+opening, a power relay closes only 100 ms after its direction relay
+switched, and the reverse pause is respected.
 
 ## How it works
 
@@ -96,11 +107,19 @@ protobuf dependency):
 - **TimeClaim:** the chip only runs as far as the test grants it. Runs are
   deterministic and faster than real time, and a scheduled pin change never
   fires late (`events_fired_late` is asserted to be 0).
-- **GpioClaim.drive_pins:** GPIO0 (BOOT) and GPIO7–13 (inputs). All are
-  released (high) at start, as on a board with nothing pressed.
-- **GpioClaim.watch_pins:** GPIO15–18 (relays) and 21 (lamp). Every edge
-  arrives with its exact emulated time.
-- **AnalogClaim:** GPIO1/2 (current clamps). `Emulator.before_step` sends
+- **I2cClaim:** 0x20 (input expander) and 0x21 (output expander) on
+  GPIO10/8. Every transaction arrives as a `BusRequest` at its exact
+  emulated time (the chip stands still until `on_i2c` has answered).
+  `gate_emu.Pca9554` keeps the registers: an output write records an edge
+  for every relay/triac that changes (pins `A_PWR`..`SSR4`), and a motor's
+  open/close (`A_OPEN`..`B_CLOSE`) follows from power + direction relay.
+  The expander state survives a chip reset, as on the board.
+- **GpioClaim.drive_pins:** GPIO9 (BOOT) and GPIO3 (the input expander's
+  interrupt: pulled low at every input change, released when the firmware
+  reads the port). Inputs on the expander are set with `GateEmu.set` like
+  pins (`PUSH_BUTTON` = 300 + its bit); a change is applied when the
+  firmware next reads.
+- **AnalogClaim:** GPIO0/1 (current sensors). `Emulator.before_step` sends
   each step's voltages (`AnalogWave`) right before that step is granted.
   The socket is `TCP_NODELAY`: with several small messages per step,
   Nagle plus delayed ACK otherwise costs ~20 ms per step.
@@ -109,6 +128,9 @@ protobuf dependency):
 - `--net user,net=10.0.2.0/24`: the gateway `10.0.2.1` is host loopback,
   which is where the firmware finds the broker. `hostfwd` reaches the
   firmware's port 80 through its own AP.
+
+The firmware logs over USB-Serial/JTAG (the board's USB-C), so esp-emu
+runs with `--console usb-jtag`.
 
 `gate_emu.py` holds the board wiring and the shared `GateTestCase`, and
 `broker.py` holds mosquitto and a recording subscriber.
@@ -119,12 +141,7 @@ wall time, so network tests poll with `run_until` instead of fixed delays.
 
 ## Emulator caveats
 
-- Before `main()` drives the relay pins low (about 67 ms after reset),
-  esp-emu reports them as *released*, which is encoded as high. That is not
-  "relay on": on the board the pull-downs decide what the relay drivers
-  see. The interlock check ignores a pin until the firmware first drives
-  it.
-- esp-emu takes the boot strapping from `--strap-mode`, not from GPIO0.
+- esp-emu takes the boot strapping from `--strap-mode`, not from GPIO9.
   Holding BOOT through a reset therefore still boots the app here; on the
   board it enters ROM download mode, so BOOT is pressed right after
   power-up.

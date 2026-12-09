@@ -13,8 +13,11 @@
 
 mod current;
 mod debounce;
+pub mod expander;
 mod gate;
+mod inputs;
 mod motor;
+mod relays;
 mod warning_light;
 
 #[cfg(test)]
@@ -23,5 +26,7 @@ mod sim;
 pub use current::{CurrentLimits, RmsWindow, SensorCheck};
 pub use debounce::Debouncer;
 pub use gate::{Controls, CoverState, Gate, GateCommand, Leaf, Snapshot, TravelTimes};
+pub use inputs::{InputBank, InputEvents, InputKind};
 pub use motor::{Direction, LeafTiming, Motor};
+pub use relays::{MotorRelays, OpenClose, PowerDirection};
 pub use warning_light::warning_light;

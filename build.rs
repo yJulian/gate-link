@@ -63,8 +63,13 @@ fn linker_be_nice() {
         std::process::exit(0);
     }
 
+    // RISC-V links with rust-lld directly, Xtensa through gcc.
+    let prefix = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("xtensa") => "-Wl,",
+        _ => "",
+    };
     println!(
-        "cargo:rustc-link-arg=-Wl,--error-handling-script={}",
+        "cargo:rustc-link-arg={prefix}--error-handling-script={}",
         std::env::current_exe().unwrap().display()
     );
 }

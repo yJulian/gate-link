@@ -7,6 +7,7 @@
 //! obstacle.
 
 use std::cell::RefCell;
+use std::convert::Infallible;
 
 use embassy_futures::select::{Either, select};
 use embassy_time::{Duration, Instant, Timer};
@@ -17,6 +18,7 @@ use super::tests::{
 use super::*;
 use crate::current::CurrentLimits;
 use crate::motor::LeafTiming;
+use crate::relays::OpenClose;
 use crate::sim::{self, PinLog, off, on};
 
 const LIMITS: CurrentLimits = CurrentLimits {
@@ -168,8 +170,8 @@ impl World {
 }
 
 /// Runs one gate step with the world reporting currents beside it.
-async fn step_with<P: OutputPin<Error = Infallible>>(
-    gate: &mut Gate<'_, P>,
+async fn step_with<R: MotorRelays>(
+    gate: &mut Gate<'_, R>,
     world: &World,
     controls: &Controls,
     log: &PinLog,
@@ -448,18 +450,16 @@ fn asymmetric_gate<'c>(
     controls: &'c Controls,
     log: &PinLog,
     position: u8,
-) -> Gate<'c, crate::sim::MockPin> {
+) -> Gate<'c, OpenClose<crate::sim::MockPin>> {
     let a = Motor::new(
-        log.pin(A_OPEN),
-        log.pin(A_CLOSE),
+        OpenClose::new(log.pin(A_OPEN), log.pin(A_CLOSE)),
         SHORT_A,
         Duration::from_secs(1),
         Duration::from_secs(1),
         position,
     );
     let b = Motor::new(
-        log.pin(B_OPEN),
-        log.pin(B_CLOSE),
+        OpenClose::new(log.pin(B_OPEN), log.pin(B_CLOSE)),
         LONG_B,
         Duration::from_secs(1),
         Duration::from_secs(1),
@@ -732,9 +732,9 @@ fn a_clamp_that_sees_no_running_motor_does_not_make_a_leaf_look_longer() {
 
 /// Runs one gate step for `ms`, then sends `interrupt` and lets the step
 /// settle right away.
-fn step_interrupted<P: OutputPin<Error = Infallible>>(
+fn step_interrupted<R: MotorRelays>(
     clock: &sim::Clock,
-    gate: &mut Gate<'_, P>,
+    gate: &mut Gate<'_, R>,
     world: &World,
     controls: &Controls,
     log: &PinLog,

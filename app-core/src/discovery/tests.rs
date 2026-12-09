@@ -11,7 +11,9 @@ use mqtt_async_embedded::packet::{EncodePacket, Publish, QoS};
 use serde_json::{Map, Value};
 
 use super::*;
-use crate::mqtt::{Command, MQTT_BUFFER_SIZE, current_messages, state_messages};
+use crate::mqtt::{
+    Command, MQTT_BUFFER_SIZE, Output, current_messages, output_messages, state_messages,
+};
 
 fn entities() -> Vec<(&'static str, Map<String, Value>)> {
     configs("1.2.3")
@@ -92,10 +94,20 @@ fn every_command_ha_can_send_is_understood() {
                 ("payload_stop", Command::Stop),
             ],
             "button" => &[("payload_press", Command::ResetWindLock)],
-            "switch" => &[
+            "switch" if command_topic == BARRIER_BYPASS_COMMAND_TOPIC => &[
                 ("payload_on", Command::SetBarrierBypass(true)),
                 ("payload_off", Command::SetBarrierBypass(false)),
             ],
+            "switch" => {
+                let output = Output::ALL
+                    .into_iter()
+                    .find(|o| OUTPUT_COMMAND_TOPICS[o.index()] == command_topic)
+                    .unwrap_or_else(|| panic!("{topic}: unknown switch"));
+                &[
+                    ("payload_on", Command::SetOutput(output, true)),
+                    ("payload_off", Command::SetOutput(output, false)),
+                ]
+            }
             other => panic!("unexpected command entity {other}"),
         };
         for (key, command) in expected {
@@ -108,7 +120,7 @@ fn every_command_ha_can_send_is_understood() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 6);
+    assert_eq!(checked, 12);
 }
 
 #[test]
@@ -116,7 +128,8 @@ fn every_state_topic_is_published_with_values_ha_understands() {
     let controls = Controls::new();
     controls.set_barrier_bypass(true);
     controls.wind_trigger();
-    let published = state_messages(&controls);
+    let mut published = state_messages(&controls).to_vec();
+    published.extend(output_messages([true, false, true]));
 
     let mut checked = 0;
     for (topic, config) in entities() {
@@ -147,7 +160,7 @@ fn every_state_topic_is_published_with_values_ha_understands() {
         );
         checked += 1;
     }
-    assert_eq!(checked, 4);
+    assert_eq!(checked, 7);
 }
 
 #[test]

@@ -7,10 +7,11 @@ time, with a browser page to work the inputs by hand and watch the gate.
 
 The page drives every input the board has (buttons, radio, wind sensor and
 its reset, both light barriers, the bypass input, BOOT), shows both leaves
-from above at their *real* position, the relays, the warning light, the
+from above at their *real* position, what the motors do and the power and
+direction relays behind it, the warning light and the spare outputs, the
 motor currents and the firmware log, and lets you change the physical
-world: each leaf's real travel time, an obstacle in its way, its clamp
-(ok / not plugged in / faulty). With --mqtt it also shows the broker
+world: each leaf's real travel time, an obstacle in its way, its current
+sensor (ok / no signal / faulty). With --mqtt it also shows the broker
 traffic and sends commands the way Home Assistant does.
 
 The harness holds the emulator's clock (as the tests do) and grants it
@@ -38,7 +39,7 @@ from urllib.parse import parse_qs, urlparse
 from broker import Broker
 from cosim import EmulatorError
 from gate_emu import (
-    A_CLOSE, A_OPEN, B_CLOSE, B_OPEN, BARRIER1, BARRIER2, BOOT_BUTTON, BYPASS, CLAMP_A, CLAMP_B,
+    A_CLOSE, A_DIR, A_OPEN, A_PWR, B_CLOSE, B_DIR, B_OPEN, B_PWR, SSR2, SSR3, SSR4, BARRIER1, BARRIER2, BOOT_BUTTON, BYPASS, SENSOR_A, SENSOR_B,
     IMAGE, LAMP, PUSH_BUTTON, RADIO, WIND_RESET, WIND_SENSOR, GateEmu, LeafModel, MotorWorld,
 )
 
@@ -62,7 +63,11 @@ INPUTS = {
     "bypass": (BYPASS, "momentary", "IN7 LS-Bypass"),
     "boot": (BOOT_BUTTON, "momentary", "BOOT (5 s beim Start: Reset)"),
 }
-RELAY_NAMES = {A_OPEN: "A_OPEN", A_CLOSE: "A_CLOSE", B_OPEN: "B_OPEN", B_CLOSE: "B_CLOSE"}
+RELAY_NAMES = {
+    A_OPEN: "A_OPEN", A_CLOSE: "A_CLOSE", B_OPEN: "B_OPEN", B_CLOSE: "B_CLOSE",
+    A_PWR: "A_PWR", A_DIR: "A_DIR", B_PWR: "B_PWR", B_DIR: "B_DIR",
+    SSR2: "SSR2", SSR3: "SSR3", SSR4: "SSR4",
+}
 MQTT_COMMANDS = {
     "open": ("mqtt_gate/cover/set", "OPEN"),
     "close": ("mqtt_gate/cover/set", "CLOSE"),
@@ -70,6 +75,7 @@ MQTT_COMMANDS = {
     "bypass_on": ("mqtt_gate/barrier_bypass/set", "ON"),
     "bypass_off": ("mqtt_gate/barrier_bypass/set", "OFF"),
     "reset_wind": ("mqtt_gate/impulse/set", "reset_anemometer"),
+    **{f"out{n}_{state.lower()}": (f"mqtt_gate/output{n}/set", state) for n in (2, 3, 4) for state in ("ON", "OFF")},
 }
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -88,8 +94,8 @@ class Session:
         self.emu = GateEmu(image)
         self.world = MotorWorld(
             self.emu,
-            LeafModel(A_OPEN, A_CLOSE, CLAMP_A, 15_000),
-            LeafModel(B_OPEN, B_CLOSE, CLAMP_B, 15_000),
+            LeafModel(A_OPEN, A_CLOSE, SENSOR_A, 15_000),
+            LeafModel(B_OPEN, B_CLOSE, SENSOR_B, 15_000),
         )
         self._load_world()
         self.speed = speed

@@ -1,15 +1,18 @@
-use core::convert::Infallible;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
+use core::sync::atomic::Ordering;
 
-use embassy_futures::select::{Either, Either4, select, select4};
+// The ESP32-C3 has no atomic read-modify-write instructions: `portable-atomic`
+// (single-core, via esp-hal) emulates them there; on the host they are native.
+use portable_atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32};
+
+use embassy_futures::select::{Either3, Either4, select3, select4};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
-use embedded_hal::digital::OutputPin;
 use log::{info, warn};
 
 use crate::current::{CurrentLimits, LeafGuard};
 use crate::motor::{Direction, Learned, Motor};
+use crate::relays::MotorRelays;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GateCommand {
@@ -375,10 +378,10 @@ enum Phase {
 
 /// The gate controller: the only owner of the two leaf motors, executing one
 /// command at a time - "start, wait-or-get-interrupted, settle".
-pub struct Gate<'c, P> {
+pub struct Gate<'c, R> {
     controls: &'c Controls,
-    a: Motor<P>,
-    b: Motor<P>,
+    a: Motor<R>,
+    b: Motor<R>,
     /// Called whenever [`Controls::cover_state`] may have changed (movement
     /// started, command settled) - the firmware publishes state from here.
     notify: fn(),
@@ -389,15 +392,15 @@ pub struct Gate<'c, P> {
     guards: [LeafGuard; 2],
 }
 
-impl<'c, P: OutputPin<Error = Infallible>> Gate<'c, P> {
+impl<'c, R: MotorRelays> Gate<'c, R> {
     /// Takes over both motors and publishes the restored state once. If the
     /// wind lock was still engaged (restored from flash), the first
     /// [`step`](Self::step) pursues "always open" right away instead of
     /// waiting for the anemometer to trip again.
     pub fn new(
         controls: &'c Controls,
-        a: Motor<P>,
-        b: Motor<P>,
+        a: Motor<R>,
+        b: Motor<R>,
         initial_wind_locked: bool,
         notify: fn(),
     ) -> Self {
@@ -431,7 +434,7 @@ impl<'c, P: OutputPin<Error = Infallible>> Gate<'c, P> {
     /// Restores travel times learned before a reboot (implausible ones,
     /// e.g. after the configured times changed a lot, are dropped).
     pub fn with_travel_times(mut self, times: TravelTimes) -> Self {
-        let restore = |motor: &mut Motor<P>, direction, time: Option<Duration>| {
+        let restore = |motor: &mut Motor<R>, direction, time: Option<Duration>| {
             if let Some(time) = time {
                 motor.restore_learned_duration(direction, time);
             }
@@ -471,11 +474,34 @@ impl<'c, P: OutputPin<Error = Infallible>> Gate<'c, P> {
         let controls = self.controls;
         let command = match self.pending.take() {
             Some(command) => command,
-            None => match select(controls.command.wait(), controls.wind_lock_reset.wait()).await {
-                Either::First(command) => command,
-                Either::Second(()) => {
-                    info!("Wind lock reset");
-                    return self.settle();
+            None => loop {
+                // Idle: meanwhile the relays may have something to tidy
+                // up (release a direction relay once the motor is off).
+                self.a.tidy();
+                self.b.tidy();
+                let tidy_at = match (self.a.tidy_at(), self.b.tidy_at()) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                let tidy = async {
+                    match tidy_at {
+                        Some(at) => Timer::at(at).await,
+                        None => core::future::pending().await,
+                    }
+                };
+                match select3(
+                    controls.command.wait(),
+                    controls.wind_lock_reset.wait(),
+                    tidy,
+                )
+                .await
+                {
+                    Either3::First(command) => break command,
+                    Either3::Second(()) => {
+                        info!("Wind lock reset");
+                        return self.settle();
+                    }
+                    Either3::Third(()) => {}
                 }
             },
         };
@@ -557,7 +583,7 @@ impl<'c, P: OutputPin<Error = Infallible>> Gate<'c, P> {
         (self.notify)();
 
         let now = Instant::now();
-        let alone = |other: &Motor<P>| back_off.is_some() && other.run_time(direction).is_none();
+        let alone = |other: &Motor<R>| back_off.is_some() && other.run_time(direction).is_none();
         let a_phase = plan(&self.a, direction, now, alone(&self.b));
         let b_phase = plan(&self.b, direction, now, alone(&self.a));
         let limits = self.limits;
@@ -643,18 +669,22 @@ impl<'c, P: OutputPin<Error = Infallible>> Gate<'c, P> {
                     && now >= start_at
                 {
                     *phase = match motor.run_time(direction) {
-                        Some(run_time) => {
-                            motor.start(direction);
-                            controls.set_energized(leaf, true);
-                            guard.start(direction, now);
-                            // Samples from before the start don't count.
-                            guard.is_new(controls.current(leaf).0);
-                            moved = true;
-                            Phase::Running(
-                                now + back_off.map_or(run_time, |max| run_time.min(max)),
-                                false,
-                            )
-                        }
+                        Some(run_time) => match motor.try_start(direction) {
+                            // The relays aren't ready for it yet (a direction
+                            // relay settling): wait for them.
+                            Err(at) => Phase::Waiting(at),
+                            Ok(()) => {
+                                controls.set_energized(leaf, true);
+                                guard.start(direction, now);
+                                // Samples from before the start don't count.
+                                guard.is_new(controls.current(leaf).0);
+                                moved = true;
+                                Phase::Running(
+                                    now + back_off.map_or(run_time, |max| run_time.min(max)),
+                                    false,
+                                )
+                            }
+                        },
                         None => Phase::Done,
                     };
                 }
@@ -726,8 +756,8 @@ impl<'c, P: OutputPin<Error = Infallible>> Gate<'c, P> {
     }
 }
 
-fn plan<P: OutputPin<Error = Infallible>>(
-    motor: &Motor<P>,
+fn plan<R: MotorRelays>(
+    motor: &Motor<R>,
     direction: Direction,
     now: Instant,
     skip_initial_delay: bool,
@@ -748,3 +778,6 @@ mod tests;
 
 #[cfg(test)]
 mod current_tests;
+
+#[cfg(test)]
+mod relay_tests;

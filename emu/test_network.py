@@ -20,8 +20,9 @@ import unittest
 from broker import Broker
 from provision import CONNECTED_LOG, EMU_SSID, provision
 from gate_emu import (
-    A_CLOSE, A_OPEN, B_CLOSE, B_OPEN, BARRIER1, BOOT_BUTTON, CLAMP_A, CLAMP_B, IMAGE, LAMP,
-    LEAF_DELAY_MS, OVERRUN_MS, PUSH_BUTTON, RUN_MS, GateTestCase, LeafModel, MotorWorld,
+    A_CLOSE, A_OPEN, B_CLOSE, B_OPEN, BARRIER1, BOOT_BUTTON, SENSOR_A, SENSOR_B, IMAGE, LAMP,
+    LEAF_DELAY_MS, OVERRUN_MS, PUSH_BUTTON, RUN_MS, SSR2, SSR3, SSR4, GateTestCase, LeafModel,
+    MotorWorld,
 )
 
 # app-core/src/mqtt.rs
@@ -33,6 +34,8 @@ BYPASS_STATE = "mqtt_gate/barrier_bypass/state"
 OBSTACLE_STATE = "mqtt_gate/obstacle/state"
 CURRENT_A = "mqtt_gate/leaf_a/current"
 CURRENT_B = "mqtt_gate/leaf_b/current"
+OUTPUT_SET = ("mqtt_gate/output2/set", "mqtt_gate/output3/set", "mqtt_gate/output4/set")
+OUTPUT_STATE = ("mqtt_gate/output2/state", "mqtt_gate/output3/state", "mqtt_gate/output4/state")
 DISCOVERY = (
     "homeassistant/cover/mqtt_gate/config",
     "homeassistant/binary_sensor/mqtt_gate_wind/config",
@@ -41,6 +44,9 @@ DISCOVERY = (
     "homeassistant/binary_sensor/mqtt_gate_obstacle/config",
     "homeassistant/sensor/mqtt_gate_current_a/config",
     "homeassistant/sensor/mqtt_gate_current_b/config",
+    "homeassistant/switch/mqtt_gate_output2/config",
+    "homeassistant/switch/mqtt_gate_output3/config",
+    "homeassistant/switch/mqtt_gate_output4/config",
 )
 
 class TestNetwork(GateTestCase):
@@ -106,12 +112,14 @@ class TestNetwork(GateTestCase):
         self.assertEqual(self.sub.last(WIND_STATE), "OFF")
         self.assertEqual(self.sub.last(BYPASS_STATE), "OFF")
         self.assertEqual(self.sub.last(OBSTACLE_STATE), "OFF")
+        for topic in OUTPUT_STATE:
+            self.wait_for(lambda topic=topic: self.sub.last(topic) == "OFF", f"{topic} not OFF")
 
         # Retained: what HA gets when it (re)subscribes later. (A live
         # subscriber is always sent retain=0, so ask a late one.)
         late = self.broker.subscribe()
         self.addCleanup(late.close)
-        topics = DISCOVERY + (COVER_STATE, WIND_STATE, BYPASS_STATE, OBSTACLE_STATE)
+        topics = DISCOVERY + (COVER_STATE, WIND_STATE, BYPASS_STATE, OBSTACLE_STATE) + OUTPUT_STATE
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline and not all(late.messages(t) for t in topics):
             time.sleep(0.05)
@@ -137,8 +145,8 @@ class TestNetwork(GateTestCase):
         emu = self.emu
         world = MotorWorld(
             emu,
-            LeafModel(A_OPEN, A_CLOSE, CLAMP_A, 13_000),
-            LeafModel(B_OPEN, B_CLOSE, CLAMP_B, 13_000),
+            LeafModel(A_OPEN, A_CLOSE, SENSOR_A, 13_000),
+            LeafModel(B_OPEN, B_CLOSE, SENSOR_B, 13_000),
         )
         # Something in A's way 5 s into the open.
         world.leaves[0].obstacle = (emu.now_ms + 5000, "open")
@@ -207,7 +215,7 @@ class TestNetwork(GateTestCase):
             return bool(starts) and any(then in line for line in log[starts[-1]:])
 
         # Note: esp-emu takes the strapping from --strap-mode, not from
-        # GPIO0, so holding BOOT through the reset still boots the app. On
+        # GPIO9, so holding BOOT through the reset still boots the app. On
         # the board, BOOT held at reset enters the ROM download mode: there
         # it is pressed right after power-up.
         emu.set(BOOT_BUTTON, False)
@@ -227,6 +235,26 @@ class TestNetwork(GateTestCase):
         # Local control keeps working through all of it.
         emu.run(200)
         self.press_and_get_start(PUSH_BUTTON)
+
+    def test_spare_outputs_switch_over_mqtt(self):
+        emu = self.emu
+        t = emu.now_ms
+        self.broker.publish(OUTPUT_SET[1], "ON")
+        self.wait_for(lambda: emu.levels[SSR3], "SSR3 not switched on")
+        self.wait_for(lambda: self.sub.last(OUTPUT_STATE[1]) == "ON", "SSR3 state not ON")
+        self.assertFalse(emu.levels[SSR2] or emu.levels[SSR4])
+
+        # Independent of the gate: a movement leaves it alone.
+        self.broker.publish(COVER_SET, "OPEN")
+        self.wait_for(lambda: emu.levels[A_OPEN], "OPEN did not reach the relays")
+        emu.run(1000)
+        self.assertTrue(emu.levels[SSR3])
+
+        self.broker.publish(OUTPUT_SET[1], "OFF")
+        self.wait_for(lambda: not emu.levels[SSR3], "SSR3 not switched off")
+        self.wait_for(lambda: self.sub.last(OUTPUT_STATE[1]) == "OFF", "SSR3 state not OFF")
+        self.assertEqual([e.pin for e in emu.edges_since(t) if e.pin in (SSR2, SSR4)], [])
+
 
 if __name__ == "__main__":
     unittest.main()

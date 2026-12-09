@@ -1,5 +1,5 @@
 """Motor current monitoring end to end: a model of the two leaves feeds each
-clamp's 50 Hz output into the real ADC pads (GPIO1/2), and the built
+current sensor's 50 Hz output into the real ADC pads (GPIO0/1), and the built
 firmware has to see end stops and obstacles in it - through esp-hal's ADC
 driver and calibration, the sampling task, the RMS windows and the gate.
 
@@ -10,7 +10,7 @@ uses the same model); these tests show the hardware path delivers them.
 import re
 
 from gate_emu import (
-    A_CLOSE, A_OPEN, B_CLOSE, B_OPEN, CLAMP_A, CLAMP_B, LEAF_DELAY_MS, OVERRUN_MS,
+    A_CLOSE, A_OPEN, B_CLOSE, B_OPEN, DIR_SETTLE_MS, SENSOR_A, SENSOR_B, LEAF_DELAY_MS, OVERRUN_MS,
     PUSH_BUTTON, RUN_MS, GateTestCase, LeafModel, MotorWorld,
 )
 
@@ -26,8 +26,8 @@ class TestCurrent(GateTestCase):
     def world(self, full_ms: float, open: bool = False) -> MotorWorld:
         return MotorWorld(
             self.emu,
-            LeafModel(A_OPEN, A_CLOSE, CLAMP_A, full_ms, open),
-            LeafModel(B_OPEN, B_CLOSE, CLAMP_B, full_ms, open),
+            LeafModel(A_OPEN, A_CLOSE, SENSOR_A, full_ms, open),
+            LeafModel(B_OPEN, B_CLOSE, SENSOR_B, full_ms, open),
         )
 
     def assertTripped(self, off_ms, stalled_ms):
@@ -62,18 +62,19 @@ class TestCurrent(GateTestCase):
         self.assertNear(emu.off_at(A_CLOSE, t0), stop)
         emu.run(6000)
         # Back off in opening order after the reverse pause: A, then B
-        # after its delay, each for 2 s.
-        self.assertNear(emu.on_at(A_OPEN, stop), stop + 1000)
-        self.assertNear(emu.off_at(A_OPEN, stop), stop + 3000)
-        self.assertNear(emu.on_at(B_OPEN, stop), stop + 3000)
-        self.assertNear(emu.off_at(B_OPEN, stop), stop + 5000)
+        # after its delay, each for 2 s - each once its direction relay
+        # (energized for closing) has dropped out.
+        self.assertNear(emu.on_at(A_OPEN, stop), stop + 1000 + DIR_SETTLE_MS)
+        self.assertNear(emu.off_at(A_OPEN, stop), stop + 3000 + DIR_SETTLE_MS)
+        self.assertNear(emu.on_at(B_OPEN, stop), stop + 3000 + DIR_SETTLE_MS)
+        self.assertNear(emu.off_at(B_OPEN, stop), stop + 5000 + DIR_SETTLE_MS)
         self.assertIsNone(emu.on_at(B_CLOSE, stop + 1), "closed again after the obstacle")
 
-    def test_clamp_reading_current_with_motors_off_is_ignored(self):
+    def test_sensor_reading_current_with_motors_off_is_ignored(self):
         emu = self.emu
         world = self.world(13_000)
-        # A clamp that reads 1 A even with the motor off (no bias circuit,
-        # a floating pin): the firmware stops trusting it ...
+        # A sensor that reads 1 A even with the motor off (faulty, a broken
+        # connection picking up hum): the firmware stops trusting it ...
         for leaf in world.leaves:
             leaf.idle_a = 1.0
         emu.run(4000)
@@ -90,12 +91,12 @@ class TestCurrent(GateTestCase):
         # Configured: 15 s each. A really takes 10 s: it hits its end stop
         # at 67 % of the configured travel - only the wide end zone, used
         # until a time is learned, makes that the end stop. B takes 17 s,
-        # past its 15 s + 1 s: it keeps looking while its clamp shows it
+        # past its 15 s + 1 s: it keeps looking while its sensor shows it
         # running.
         MotorWorld(
             emu,
-            LeafModel(A_OPEN, A_CLOSE, CLAMP_A, 10_000),
-            LeafModel(B_OPEN, B_CLOSE, CLAMP_B, 17_000),
+            LeafModel(A_OPEN, A_CLOSE, SENSOR_A, 10_000),
+            LeafModel(B_OPEN, B_CLOSE, SENSOR_B, 17_000),
         )
         t0 = self.press_and_get_start(PUSH_BUTTON)
         emu.run(LEAF_DELAY_MS + 17_000 + 5000)
@@ -111,8 +112,8 @@ class TestCurrent(GateTestCase):
         # Configured: 15 s each. Real: A 12 s, B 13 s.
         world = MotorWorld(
             emu,
-            LeafModel(A_OPEN, A_CLOSE, CLAMP_A, 12_000),
-            LeafModel(B_OPEN, B_CLOSE, CLAMP_B, 13_000),
+            LeafModel(A_OPEN, A_CLOSE, SENSOR_A, 12_000),
+            LeafModel(B_OPEN, B_CLOSE, SENSOR_B, 13_000),
         )
 
         def learned():
@@ -136,14 +137,15 @@ class TestCurrent(GateTestCase):
             self.assertTrue(abs(ms - real) <= 100, f"{leaf}: learned {ms} ms for {real} ms")
 
         # After a reset the learned times come back from flash. Make both
-        # clamps untrustworthy, so the leaves run on time alone - the
-        # learned time, not the configured 15 s.
+        # sensors untrustworthy, so the leaves run on time alone - the
+        # learned time, not the configured 15 s. Closing starts once the
+        # direction relays have settled.
         emu.reset()
         emu.boot()
         for leaf in world.leaves:
             leaf.idle_a = 1.0
         emu.run(3000)
-        t0 = self.press_and_get_start(PUSH_BUTTON)  # open -> close
+        t0 = self.press_and_get_start(PUSH_BUTTON) + DIR_SETTLE_MS  # open -> close
         emu.run(LEAF_DELAY_MS + 15_000 + OVERRUN_MS + 1000)
         self.assertNear(emu.off_at(B_CLOSE, t0), t0 + times[("B", "Closing")] + OVERRUN_MS, slack=10)
         self.assertNear(emu.off_at(A_CLOSE, t0), t0 + LEAF_DELAY_MS + times[("A", "Closing")] + OVERRUN_MS, slack=10)

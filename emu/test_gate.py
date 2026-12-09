@@ -1,9 +1,10 @@
 """End-to-end tests of the real firmware image in esp-emu.
 
 The gate logic itself is unit-tested on the host (gate-core); these tests
-check what only the real binary can show: the GPIO pin mapping in main.rs,
-input polarity and debouncing on real GPIO reads, the task wiring, and
-persistence through the real flash driver across a chip reset.
+check what only the real binary can show: the board wiring (which expander
+pin is which input, relay and triac), the expanders driven through the real
+I2C driver, input polarity and debouncing on real reads, the task wiring,
+and persistence through the real flash driver across a chip reset.
 
 The image boots with blank config, i.e. in provisioning mode - local control
 has to work there too.
@@ -13,9 +14,10 @@ has to work there too.
 """
 
 from gate_emu import (
-    A_CLOSE, A_OPEN, B_CLOSE, B_OPEN, BARRIER1, BARRIER2, BLINK_HALF_MS, BYPASS, LAMP,
-    LEAF_DELAY_MS, OVERRUN_MS, PRESS_LATENCY_MS, BARRIER_LATENCY_MS, RADIO, RUN_MS,
-    PUSH_BUTTON, WIND_RESET, WIND_SENSOR, GateTestCase,
+    A_CLOSE, A_DIR, A_OPEN, A_PWR, B_CLOSE, B_DIR, B_OPEN, B_PWR, BARRIER1, BARRIER2,
+    BLINK_HALF_MS, BYPASS, DIR_SETTLE_MS, LAMP, LEAF_DELAY_MS, OVERRUN_MS, PRESS_LATENCY_MS,
+    BARRIER_LATENCY_MS, RADIO, RUN_MS, PUSH_BUTTON, SSR2, SSR3, SSR4, WIND_RESET,
+    WIND_SENSOR, GateTestCase,
 )
 
 
@@ -123,8 +125,8 @@ class TestGate(GateTestCase):
         # B first, A after its delay.
         t0 = self.press_and_get_start(PUSH_BUTTON)
         emu.run(LEAF_DELAY_MS + 1000)
-        self.assertNear(emu.on_at(B_CLOSE, t0), t0)
-        self.assertNear(emu.on_at(A_CLOSE, t0), t0 + LEAF_DELAY_MS)
+        self.assertNear(emu.on_at(B_CLOSE, t0), t0 + DIR_SETTLE_MS)
+        self.assertNear(emu.on_at(A_CLOSE, t0), t0 + LEAF_DELAY_MS + DIR_SETTLE_MS)
         self.assertIsNone(emu.on_at(A_OPEN, t0))
         self.assertIsNone(emu.on_at(B_OPEN, t0))
 
@@ -145,7 +147,7 @@ class TestGate(GateTestCase):
 
         # Closing (B first) stops as soon as barrier 2 breaks ...
         t0 = self.press_and_get_start(PUSH_BUTTON)
-        self.assertNear(emu.on_at(B_CLOSE, t0), t0)
+        self.assertNear(emu.on_at(B_CLOSE, t0), t0 + DIR_SETTLE_MS)
         emu.run(2000)
         t_break = emu.now_ms
         emu.set(BARRIER2, False)
@@ -182,6 +184,49 @@ class TestGate(GateTestCase):
         emu.press(PUSH_BUTTON, 200)
         emu.run(2000)
         self.assertEqual([e for e in emu.relay_edges(t) if e.level], [])
+
+    def test_closing_switches_direction_then_power_and_back(self):
+        emu = self.emu
+        self.press_and_get_start(PUSH_BUTTON)
+        emu.run(RUN_MS + OVERRUN_MS + LEAF_DELAY_MS + 1000)  # open
+
+        t0 = self.press_and_get_start(PUSH_BUTTON)  # close: B first
+        emu.run(LEAF_DELAY_MS + RUN_MS + OVERRUN_MS + 1000)
+        b = [(e.pin, e.level, round(e.t_ms - t0)) for e in emu.physical_edges(t0) if e.pin in (B_PWR, B_DIR)]
+        run = RUN_MS + OVERRUN_MS
+        self.assertEqual(
+            [(pin, level) for pin, level, _ in b],
+            [(B_DIR, True), (B_PWR, True), (B_PWR, False), (B_DIR, False)],
+        )
+        # The direction relay drops out once the whole gate is idle (A
+        # finishes 3 s later), and only once A's power relay has opened.
+        for (_, _, t), expected in zip(b, (0, DIR_SETTLE_MS, DIR_SETTLE_MS + run, LEAF_DELAY_MS + DIR_SETTLE_MS + run)):
+            self.assertLessEqual(abs(t - expected), 5, b)
+        self.assertNear(emu.off_at(A_DIR, t0), t0 + LEAF_DELAY_MS + DIR_SETTLE_MS + run + DIR_SETTLE_MS)
+        self.assertEqual(emu.physical_on(), [])
+
+    def test_a_reset_releases_relays_left_on(self):
+        emu = self.emu
+        # The expander isn't reset with the chip: a reset mid-movement leaves
+        # the motors running until the new boot takes the expander over.
+        self.press_and_get_start(PUSH_BUTTON)
+        emu.run(4000)
+        self.assertEqual(emu.physical_on(), ["A_PWR", "B_PWR"])
+        self.assertTrue(emu.levels[A_OPEN] and emu.levels[B_OPEN])
+        emu.reset()
+        emu.run(100)
+        self.assertEqual(emu.physical_on(), [])
+        off = [e.t_ms for e in emu.physical_edges(0) if not e.level]
+        self.assertTrue(off and max(off) < 100, f"relays released only at {off} ms after the reset")
+
+    def test_spare_outputs_stay_off(self):
+        emu = self.emu
+        self.press_and_get_start(PUSH_BUTTON)
+        emu.run(2000)
+        for pin in (SSR2, SSR3, SSR4):
+            self.assertFalse(emu.levels[pin])
+            self.assertEqual([e for e in emu.edges if e.pin == pin], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,7 +11,9 @@ process registers as one consumer that
 - watches the relay/lamp outputs (GpioClaim.watch_pins): every edge arrives
   stamped with its exact emulated time;
 - optionally puts voltages on analog pads (AnalogClaim + AnalogWave), e.g.
-  a current clamp's output, computed per time step by `before_step`.
+  a current sensor's output, computed per time step by `before_step`;
+- optionally answers I2C transactions for claimed addresses (I2cClaim +
+  BusRequest/BusReply): device models in Python, e.g. an I/O expander.
 
 The wire format is proto/esp_cosim.proto of the esp-emulator repository,
 encoded by hand (no protobuf dependency), following its
@@ -99,6 +101,8 @@ _GPIO_LEVEL = 3
 _REGISTER = 4
 _REGISTER_ACK = 5
 _GPIO_DRIVE = 6
+_BUS_REQUEST = 7
+_BUS_REPLY = 8
 _CHIP_RESET = 9
 _TIME_GRANT = 40
 _TIME_WAITING = 41
@@ -107,11 +111,15 @@ _ANALOG_WAVE = 42
 _PROTO_VERSION = 1
 
 
-def _register(name: str, drive_pins, watch_pins, analog_pins=()) -> bytes:
+def _register(name: str, drive_pins, watch_pins, analog_pins=(), i2c=None) -> bytes:
     gpio = _field(1, _mask(drive_pins)) + _field(2, _mask(watch_pins))
     claims = _ld(3, _ld(1, gpio)) + _ld(3, _ld(23, b""))  # Claim.gpio, Claim.time
     for pin in analog_pins:
         claims += _ld(3, _ld(5, _field(1, pin)))  # Claim.analog
+    if i2c is not None:
+        scl, sda, addresses = i2c
+        for addr in addresses:  # Claim.i2c: addr, scl_pin, sda_pin
+            claims += _ld(3, _ld(2, _field(1, addr) + _field(2, scl) + _field(3, sda)))
     reg = _field(1, _PROTO_VERSION) + _ld(2, name.encode()) + claims
     return _ld(_REGISTER, reg)
 
@@ -125,6 +133,11 @@ def _analog_wave(at_ns: int, pin: int, period_ns: int, millivolts) -> bytes:
     packed = b"".join(_varint(max(0, int(mv))) for mv in millivolts)
     w = _field(1, pin) + _field(2, period_ns) + _ld(3, packed)
     return _field(_SIM_TIME, at_ns) + _ld(_ANALOG_WAVE, w)
+
+
+def _bus_reply(correlation_id: int, ack: bool, data: bytes) -> bytes:
+    r = _field(1, correlation_id) + _field(2, int(ack)) + _ld(3, data) + _field(4, 1)  # BUS_OP_I2C
+    return _ld(_BUS_REPLY, r)
 
 
 def _time_grant(advance_ns: int) -> bytes:
@@ -183,12 +196,15 @@ class Emulator:
         watch_pins,
         *,
         esp_emu: str = "esp-emu",
-        chip: str = "esp32s3",
+        chip: str = "esp32c3",
         quantum_ms: float = 10.0,
         hostfwd: dict[int, int] | None = None,
         extra_args: tuple[str, ...] = (),
         analog_pins=(),
+        i2c=None,
     ):
+        """`i2c`: (scl_pin, sda_pin, addresses) - I2C targets answered by
+        `on_i2c`."""
         self._tmp = tempfile.mkdtemp(prefix="gate-emu-")
         self._image = os.path.join(self._tmp, "flash.bin")
         shutil.copyfile(image, self._image)
@@ -199,6 +215,12 @@ class Emulator:
         # granted each step: the place to send what the chip should see
         # during it (e.g. analog_wave), from the levels it left.
         self.before_step = None
+        # Called as on_i2c(t_ns, addr, write, read_len, continues) for every
+        # transaction to a claimed address; returns (ack, data).
+        self.on_i2c = None
+        # Called as on_chip_reset(t_ns) when the chip resets (the boot
+        # counter is already up).
+        self.on_chip_reset = None
         self.quantum_ns = int(quantum_ms * MS)
 
         self.now_ns = 0  # emulated time the chip is stopped at
@@ -225,6 +247,8 @@ class Emulator:
                 "--cosim-tcp", f"127.0.0.1:{port}",
                 "--control-tcp", f"127.0.0.1:{control_port}",
                 "--log-color", "never",
+                # esp-println writes to USB-Serial/JTAG (the board's USB-C).
+                "--console", "usb-jtag",
                 "--log-file", os.path.join(self._tmp, "emu.log"),
                 *extra_args,
             ],
@@ -246,7 +270,7 @@ class Emulator:
         self._sock.settimeout(self.STALL_TIMEOUT_S)
         self._control_sock = self._connect(control_port)
         self._control = self._control_sock.makefile("rw", newline="\n")
-        self._send(_register("gate-link-test", self.drive_pins, self.watch_pins, self.analog_pins))
+        self._send(_register("gate-link-test", self.drive_pins, self.watch_pins, self.analog_pins, i2c))
         self._handshake()
         # The chip stands still at registration until we grant time; keep
         # every input released (high = not pressed / barrier clear).
@@ -326,6 +350,16 @@ class Emulator:
             for pin in self.watch_pins:
                 self.levels[pin] = bool(levels >> pin & 1)
             self.now_ns = t
+            if self.on_chip_reset is not None:
+                self.on_chip_reset(t)
+        elif _BUS_REQUEST in msg:
+            req = _decode(msg[_BUS_REQUEST])
+            cid = req.get(1, 0)
+            i2c = _decode(req.get(2, b""))
+            ack, data = False, b""
+            if self.on_i2c is not None:
+                ack, data = self.on_i2c(t, i2c.get(2, 0), i2c.get(3, b""), i2c.get(4, 0), bool(i2c.get(5, 0)))
+            self._send(_bus_reply(cid, ack, data))
         elif _CLOCK_SYNC in msg:
             c = _decode(msg[_CLOCK_SYNC])
             names = ("events_fired_late", "max_lateness_ns", "broadcasts_dropped", "scheduled_dropped")

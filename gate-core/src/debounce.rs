@@ -2,6 +2,7 @@
 /// one event per press: both the press and the release must stay stable for
 /// `stable_samples` consecutive samples, so short spikes (e.g. induced into
 /// long cables by the motors switching) and contact bounce are ignored.
+#[derive(Clone, Copy)]
 pub struct Debouncer {
     stable_samples: u8,
     /// true = released, waiting for a press; false = pressed, waiting for release.
@@ -34,6 +35,12 @@ impl Debouncer {
         let fired = self.armed;
         self.armed = !self.armed;
         fired
+    }
+
+    /// Nothing in progress: the input is where it was last accepted, so
+    /// until it changes, more samples won't report anything.
+    pub fn is_settled(&self) -> bool {
+        self.stable == 0
     }
 }
 

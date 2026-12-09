@@ -37,17 +37,18 @@ use mqtt_async_embedded::packet::QoS;
 use mqtt_async_embedded::transport::MqttTransport;
 
 use app_core::config::AppConfig;
-use app_core::mqtt::MQTT_BUFFER_SIZE;
+use app_core::mqtt::{COMMAND_TOPICS, MQTT_BUFFER_SIZE};
 
-const MAX_TOPICS: usize = 4;
+const MAX_TOPICS: usize = COMMAND_TOPICS.len();
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
 /// How many incoming messages/subscriptions may be queued before the producer
 /// has to wait.
 const QUEUE_DEPTH: usize = 8;
 /// How many outgoing messages are buffered; beyond that the oldest is dropped.
-/// Big enough for a full republish after reconnect (discovery + state).
-const OUTGOING_DEPTH: usize = 16;
+/// Big enough for a full republish after reconnect (discovery + state:
+/// 18 messages), with room to spare.
+const OUTGOING_DEPTH: usize = 32;
 const KEEP_ALIVE: Duration = Duration::from_secs(50);
 /// How often the connection loop wakes up to give `MqttClient::poll` a chance
 /// to send a due PINGREQ. Keep-alive + this must stay well below 1.5x keep-alive.

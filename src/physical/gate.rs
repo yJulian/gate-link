@@ -7,22 +7,25 @@
 
 use app_core::mqtt::{Command, current_messages, state_messages};
 use app_core::storage::{GateState, LearnedTravelTimes};
-use esp_hal::gpio::Output;
-use gate_core::{Controls, Gate, Leaf, LeafTiming, Motor, Snapshot};
+use gate_core::{Controls, Gate, Leaf, LeafTiming, Motor, PowerDirection, Snapshot};
 use log::warn;
 use mqtt_async_embedded::packet::QoS;
 
 use crate::infra::mqtt_client;
 use crate::infra::storage::{self, SharedFlash};
+use crate::physical::board::OutputPin;
 use crate::physical::gate_config::{
     CURRENT_LIMITS, END_STOP_OVERRUN, REVERSE_PAUSE, WARNING_LIGHT_HALF_PERIOD,
 };
+use crate::physical::outputs;
+
+/// A leaf's power and direction relay (see `physical::board`).
+pub type Relays = PowerDirection<OutputPin>;
 
 pub struct MotorSettings {
-    /// Already driven low - created first thing in `main` so the relays never
-    /// float while the rest of the system boots.
-    pub open_pin: Output<'static>,
-    pub close_pin: Output<'static>,
+    /// Already released - the output expander is taken over first thing in
+    /// `main`, so the relays are off while the rest of the system boots.
+    pub relays: Relays,
     pub timing: LeafTiming,
     pub initial_position: u8, // 0..255, restored from flash so a reboot resumes where it left off
 }
@@ -32,10 +35,12 @@ static CONTROLS: Controls = Controls::new();
 /// Executes an MQTT command (from `app::mqtt_handler`). Never blocks.
 pub fn execute(command: Command) {
     command.apply(&CONTROLS);
-    if let Command::SetBarrierBypass(_) = command {
+    match command {
         // Doesn't go through the gate task (until it's used up), so publish
         // the new switch state right away.
-        publish_state();
+        Command::SetBarrierBypass(_) => publish_state(),
+        Command::SetOutput(output, on) => outputs::set(output, on),
+        _ => {}
     }
 }
 
@@ -102,14 +107,13 @@ pub fn publish_state() {
 /// Blinks the warning light while the gate moves or the barrier bypass is
 /// armed (see `gate_core::warning_light`).
 #[embassy_executor::task]
-pub async fn warning_light_task(pin: Output<'static>) -> ! {
+pub async fn warning_light_task(pin: OutputPin) -> ! {
     gate_core::warning_light(&CONTROLS, pin, WARNING_LIGHT_HALF_PERIOD).await
 }
 
-fn motor(settings: MotorSettings) -> Motor<Output<'static>> {
+fn motor(settings: MotorSettings) -> Motor<Relays> {
     Motor::new(
-        settings.open_pin,
-        settings.close_pin,
+        settings.relays,
         settings.timing,
         END_STOP_OVERRUN,
         REVERSE_PAUSE,

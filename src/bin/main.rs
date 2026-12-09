@@ -14,10 +14,13 @@ use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Timer};
 use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcConfig, Attenuation};
 use esp_hal::clock::CpuClock;
-use esp_hal::gpio::{AnyPin, Input, InputConfig, Level, Output, OutputConfig, Pin, Pull};
+use esp_hal::gpio::{AnyPin, Input, InputConfig, Pin, Pull};
+use esp_hal::i2c::master::{Config as I2cConfig, I2c, SoftwareTimeout};
+use esp_hal::time::Rate;
 use esp_hal::timer::timg::TimerGroup;
 use esp_radio::wifi::{Interface, WifiController};
 use esp_storage::FlashStorage;
+use gate_core::PowerDirection;
 use log::{error, info};
 use mqtt_gate::app::{discovery, mqtt_handler};
 use mqtt_gate::infra::storage::SharedFlash;
@@ -25,15 +28,16 @@ use mqtt_gate::infra::{
     dhcp_server, mqtt_client, provisioning_http, reset_button, storage, wifi_ap, wifi_sta,
 };
 use mqtt_gate::mk_static;
-use mqtt_gate::physical::{self, gate_config};
+use mqtt_gate::physical::{self, board, gate_config};
 use picoserve::AppBuilder as _;
 
 #[panic_handler]
 fn panic(panic_info: &core::panic::PanicInfo) -> ! {
     error!("{}", panic_info);
-    // Reboot rather than hang: a hung controller ignores the push button and
-    // the light barriers until someone power-cycles it. The relays are driven
-    // low again first thing on boot.
+    // Every relay and triac off - the output expander isn't reset with the
+    // chip - then reboot rather than hang: a hung controller ignores the
+    // push button and the light barriers until someone power-cycles it.
+    board::release_all_outputs();
     esp_hal::system::software_reset()
 }
 
@@ -48,10 +52,6 @@ esp_bootloader_esp_idf::esp_app_desc!();
 #[embassy_executor::task]
 async fn net_task(mut runner: embassy_net::Runner<'static, Interface<'static>>) -> ! {
     runner.run().await
-}
-
-fn relay_output(pin: AnyPin<'static>) -> Output<'static> {
-    Output::new(pin, Level::Low, OutputConfig::default())
 }
 
 fn pulled_up_input(pin: AnyPin<'static>) -> Input<'static> {
@@ -73,32 +73,39 @@ async fn idle_forever() -> ! {
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
     // generator version: 1.3.0
-    // generator parameters: --chip esp32s3 -o alloc -o unstable-hal -o wifi -o embassy -o ble-trouble -o log -o vscode -o zed -o ci
+    // generator parameters: --chip esp32c3 -o alloc -o unstable-hal -o wifi -o embassy -o ble-trouble -o log -o vscode -o zed -o ci
 
     esp_println::logger::init_logger_from_env();
 
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
 
-    // --- Gate wiring - change the GPIO numbers to match your setup. Timing
-    // (run times, per-leaf initial delays) lives in `physical::gate_config`. ---
+    // --- The gate-link board's wiring: see `physical::board`. Timing (run
+    // times, per-leaf initial delays) lives in `physical::gate_config`. ---
     //
-    // ESP32-S3 pins that must stay free here: strapping pins (GPIO0/3/45/46),
-    // USB D-/D+ (GPIO19/20), UART0 console (GPIO43/44), the module's
-    // flash/PSRAM (GPIO26-37), the devkit's RGB LED (GPIO38/48). Analog
-    // inputs must be on ADC1 (GPIO1-10): ADC2 can't be used while Wi-Fi is
-    // on. GPIO1/2 are the motor current clamps (see `physical::current`).
-    //
-    // Relay outputs come first, before anything else, so the motors are
-    // guaranteed off as early as possible after reset.
-    let leaf_a_open = relay_output(peripherals.GPIO15.degrade());
-    let leaf_a_close = relay_output(peripherals.GPIO16.degrade());
-    let leaf_b_open = relay_output(peripherals.GPIO17.degrade());
-    let leaf_b_close = relay_output(peripherals.GPIO18.degrade());
-    // LAMP_BLINK net: the warning light, driven like a relay.
-    let warning_light = relay_output(peripherals.GPIO21.degrade());
+    // Every relay and triac sits behind the output expander, which keeps its
+    // state across a reset of the chip: it is taken over first, before
+    // anything else, so the motors are off as early as possible after reset.
+    // Without it there is no local control at all, so this keeps trying.
+    let i2c = I2c::new(
+        peripherals.I2C0,
+        I2cConfig::default()
+            .with_frequency(Rate::from_khz(400))
+            .with_software_timeout(SoftwareTimeout::Transaction(
+                esp_hal::time::Duration::from_millis(10),
+            )),
+    )
+    .expect("I2C config")
+    .with_sda(peripherals.GPIO8)
+    .with_scl(peripherals.GPIO10);
+    board::install_bus(i2c);
+    while let Err(err) = board::OUTPUTS.init() {
+        error!("Output expander unreachable: {err:?} - retrying");
+        let start = esp_hal::time::Instant::now();
+        while start.elapsed() < esp_hal::time::Duration::from_millis(100) {}
+    }
 
-    esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 73744);
+    esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 66320);
     esp_alloc::heap_allocator!(size: 64 * 1024);
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
@@ -117,9 +124,9 @@ async fn main(spawner: Spawner) -> ! {
         Mutex::new(FlashStorage::new(peripherals.FLASH))
     );
 
-    // GPIO0 = onboard "BOOT" button on most ESP32 devkits. Held for 5s at boot,
-    // this clears the stored config and drops the device back into provisioning mode.
-    let mut boot_button = pulled_up_input(peripherals.GPIO0.degrade());
+    // GPIO9 = the board's BOOT button (SW2). Held for 5s at boot, this clears
+    // the stored config and drops the device back into provisioning mode.
+    let mut boot_button = pulled_up_input(peripherals.GPIO9.degrade());
     reset_button::check_and_maybe_erase(&mut boot_button, &mut *flash.lock().await).await;
 
     let app_config = storage::load(&mut *flash.lock().await).await;
@@ -127,55 +134,41 @@ async fn main(spawner: Spawner) -> ! {
         .await
         .unwrap_or_default();
 
-    // All inputs are active-low with an internal pull-up, same as the BOOT button.
-    let push_button = pulled_up_input(peripherals.GPIO7.degrade());
-    let radio_button = pulled_up_input(peripherals.GPIO8.degrade());
-    let wind_sensor = pulled_up_input(peripherals.GPIO9.degrade());
-    let wind_reset = pulled_up_input(peripherals.GPIO10.degrade());
-    let light_barrier1 = pulled_up_input(peripherals.GPIO11.degrade());
-    let light_barrier2 = pulled_up_input(peripherals.GPIO12.degrade());
-    // IN7: arms the one-shot light barrier bypass (same as the MQTT switch).
-    let barrier_bypass_button = pulled_up_input(peripherals.GPIO13.degrade());
-
     // Local gate control is started before - and independently of - any
     // networking: push button, radio remote, wind guard and light barriers
     // keep working without Wi-Fi/MQTT and even in provisioning mode.
+    let relays = |power, direction| {
+        PowerDirection::new(
+            board::OUTPUTS.pin(power),
+            board::OUTPUTS.pin(direction),
+            gate_config::DIRECTION_RELAY_ENERGIZED_FOR,
+            gate_config::RELAY_SETTLE,
+        )
+    };
     let leaf_a = physical::gate::MotorSettings {
-        open_pin: leaf_a_open,
-        close_pin: leaf_a_close,
+        relays: relays(board::M1_PWR, board::M1_DIR),
         timing: gate_config::LEAF_A,
         initial_position: gate_state.leaf_a_position,
     };
     let leaf_b = physical::gate::MotorSettings {
-        open_pin: leaf_b_open,
-        close_pin: leaf_b_close,
+        relays: relays(board::M2_PWR, board::M2_DIR),
         timing: gate_config::LEAF_B,
         initial_position: gate_state.leaf_b_position,
     };
     spawner.spawn(physical::gate::task(leaf_a, leaf_b, flash, gate_state.wind_locked).unwrap());
-    spawner.spawn(physical::inputs::edge_task(push_button, physical::gate::impulse).unwrap());
-    spawner.spawn(physical::inputs::edge_task(radio_button, physical::gate::impulse).unwrap());
-    spawner.spawn(physical::inputs::edge_task(wind_sensor, physical::gate::wind_trigger).unwrap());
-    spawner
-        .spawn(physical::inputs::edge_task(wind_reset, physical::gate::reset_wind_lock).unwrap());
-    spawner
-        .spawn(physical::inputs::level_task(light_barrier1, physical::gate::barrier1_set).unwrap());
-    spawner
-        .spawn(physical::inputs::level_task(light_barrier2, physical::gate::barrier2_set).unwrap());
-    spawner.spawn(
-        physical::inputs::edge_task(barrier_bypass_button, physical::gate::arm_barrier_bypass)
-            .unwrap(),
-    );
-    spawner.spawn(physical::gate::warning_light_task(warning_light).unwrap());
+    spawner.spawn(physical::gate::warning_light_task(board::OUTPUTS.pin(board::SSR1)).unwrap());
+    // INT_IN has its own pull-up on the board.
+    let input_interrupt = Input::new(peripherals.GPIO3, InputConfig::default());
+    spawner.spawn(physical::inputs::task(input_interrupt).unwrap());
 
-    // Motor current clamps on ADC1 (11 dB: 0..~3.1 V, curve-calibrated to mV).
+    // Motor current sensors on ADC1 (11 dB: 0..~2.5 V, curve-calibrated to mV).
     let mut adc_config = AdcConfig::new();
-    let clamp_a =
+    let sensor_a =
+        adc_config.enable_pin_with_cal::<_, AdcCalCurve<_>>(peripherals.GPIO0, Attenuation::_11dB);
+    let sensor_b =
         adc_config.enable_pin_with_cal::<_, AdcCalCurve<_>>(peripherals.GPIO1, Attenuation::_11dB);
-    let clamp_b =
-        adc_config.enable_pin_with_cal::<_, AdcCalCurve<_>>(peripherals.GPIO2, Attenuation::_11dB);
     let adc = Adc::new(peripherals.ADC1, adc_config);
-    spawner.spawn(physical::current::task(adc, clamp_a, clamp_b).unwrap());
+    spawner.spawn(physical::current::task(adc, sensor_a, sensor_b).unwrap());
 
     let (wifi_controller, interfaces) =
         match esp_radio::wifi::new(peripherals.WIFI, Default::default()) {

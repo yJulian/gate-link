@@ -4,10 +4,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-Firmware for an ESP32-S3 that drives a two-leaf sliding/swing gate (two 24V-relay
-motors) and exposes it to Home Assistant over MQTT (with HA MQTT Discovery).
+Firmware for the gate-link board (`pcb/`, a git submodule with the KiCad
+project: ESP32-C3-WROOM-02, two TCA9554 I2C expanders for relays/triacs and
+opto inputs, ACS724 motor current sensors) that drives a two-leaf
+sliding/swing gate (two 230 V motors, each on a power + direction relay)
+and exposes it to Home Assistant over MQTT (with HA MQTT Discovery).
 `no_std` Rust on Embassy (async executor via `esp-rtos`), targeting
-`xtensa-esp32s3-none-elf`.
+`riscv32imc-unknown-none-elf`.
 
 ## Build / lint / flash
 
@@ -16,8 +19,10 @@ physical hardware (or `espflash`) to run. Everything that doesn't touch the
 ESP32 lives in three hardware-independent workspace crates that *are*
 unit-tested on the host:
 
-- `gate-core` — gate control: relay timing, safety inputs, barrier bypass,
-  warning light, input debouncing, motor current monitoring.
+- `gate-core` — gate control: relay timing (incl. the power/direction relay
+  sequencing), safety inputs, barrier bypass, warning light, input
+  debouncing and the input bank, motor current monitoring, and the
+  PCA9554 expander driver.
 - `app-core` — provisioning config + form, MQTT topics/commands/state, HA
   discovery configs, the flash record format.
 - `vendor/mqtt-async-embedded` — the patched MQTT client (wire format,
@@ -34,21 +39,25 @@ emu/play.sh [--mqtt]               # the same image interactively: web page on h
 ```
 
 `emu/` holds end-to-end tests of the *built firmware* in esp-emu (CI job
-`emulator-tests`): `emu/cosim.py` drives the input GPIOs and records every
-relay/lamp edge over esp-emu's co-simulation socket, in lockstep (it holds
-the emulated clock). `emu/test_gate.py` asserts pin mapping, debouncing,
-task wiring, relay interlocks and flash persistence across a chip reset;
+`emulator-tests`): `emu/cosim.py` talks to esp-emu's co-simulation socket
+in lockstep (it holds the emulated clock), drives GPIOs and answers I2C
+transactions; `emu/gate_emu.py` models both PCA9554 expanders on it (inputs
+with their interrupt line, every relay/triac edge recorded, motor
+open/close derived from power + direction relay). `emu/test_gate.py`
+asserts the board wiring, debouncing, task wiring, relay interlocks
+(direction relay never switched under load) and flash persistence across a
+chip reset (the expander keeps its state across it);
 `emu/test_network.py` provisions through the firmware's soft AP and drives
 the gate over MQTT against a local mosquitto; `emu/test_current.py` feeds
-modelled 50 Hz clamp signals into the ADC pads. `emu/play.sh` runs the same
+modelled 50 Hz current sensor signals into the ADC pads. `emu/play.sh` runs the same
 image interactively in real time, with a local web page to work the inputs
 and the modelled leaves by hand (`emu/interactive.py`/`.html`; only that
 page's loop thread touches the emulator, the HTTP handlers queue commands). Gate *behaviour* still gets
-its test in `gate-core`; add an emu test when the wiring in `main.rs`, the
+its test in `gate-core`; add an emu test when the wiring (`main.rs`, `board.rs`), the
 hardware path or the network path matters. See `emu/README.md`.
 
 `cargo test-core` is an alias in `.cargo/config.toml`: plain `cargo test`
-doesn't work because the default target is xtensa and the global `build-std`
+doesn't work because the default target is the ESP32-C3 and the global `build-std`
 can only be extended (not cleared) from the CLI, so the alias builds for
 `host-tuple` and adds `std`/`test` to `build-std`. Gate tests run on a simulated
 clock (embassy-time `mock-driver`) via the harness in `gate-core/src/sim.rs`:
@@ -64,8 +73,10 @@ tested against a scripted transport that splits and merges packets like TCP.
 `src/`** — `src/` should only move data between them and the hardware.
 
 The toolchain is pinned via `rust-toolchain.toml` to the `esp` channel
-(installed with [`espup`](https://github.com/esp-rs/espup)), and the target
-(`xtensa-esp32s3-none-elf`) plus `build-std` are set in `.cargo/config.toml` —
+(installed with [`espup`](https://github.com/esp-rs/espup); a nightly is
+needed for `impl_trait_in_assoc_type`, and it builds RISC-V via
+`build-std` too), and the target (`riscv32imc-unknown-none-elf`) plus
+`build-std` are set in `.cargo/config.toml` —
 `cargo build` with no `--target` already does the right thing. CI
 (`.github/workflows/rust_ci.yml`) runs build/fmt/clippy/test-core on
 `esp-rs/xtensa-toolchain`, plus the `emu/` tests in esp-emu, for every push
@@ -81,32 +92,40 @@ Three-layer split, enforced by module docs (`src/app/mod.rs`,
   (AP mode only), flash storage, and the MQTT transport.
 - **`app/`** — what the device does with the MQTT connection `infra` provides:
   the central inbound message handler and HA discovery config publishing.
-- **`physical/`** — GPIO-level gate control: wiring the `gate-core` logic to
-  real relay outputs, the timing constants (`gate_config.rs`), generic
-  debounced input watchers, and the motor current clamps on ADC1
+- **`physical/`** — board-level gate control: the board's wiring and the
+  shared I2C bus (`board.rs`), wiring the `gate-core` logic to the relays
+  behind the output expander, the timing constants (`gate_config.rs`), the
+  input task reading the input expander (`inputs.rs`), the spare triac
+  outputs (`outputs.rs`), and the motor current sensors on ADC1
   (`current.rs`).
 
 `src/lib.rs` just re-exports these three plus the `mk_static!` macro
 (promotes a runtime value to `&'static mut` via a leaked `StaticCell` — the
 standard way to give Embassy tasks something with `'static` lifetime).
-`src/bin/main.rs` is the only place that owns peripherals, wires GPIO pins to
-gate settings, and spawns every Embassy task.
+`src/bin/main.rs` is the only place that owns peripherals, wires them (and
+the expander pins named in `physical::board`) to gate settings, and spawns
+every Embassy task.
 
 ### Boot flow (`main.rs`)
 
-0. Very first thing after `esp_hal::init`: drive all four relay outputs low,
-   so the motors are guaranteed off as early as possible after reset.
+0. Very first thing after `esp_hal::init`: bring up I2C (GPIO8/10, 400 kHz)
+   and take over the output expander (`board::OUTPUTS.init()`: output
+   register 0, then all pins outputs), retrying until it answers. The
+   expander is *not* reset with the chip, so until then whatever was on
+   before the reset stays on. The panic handler releases every expander
+   pin (`board::release_all_outputs`) before rebooting.
 1. Init heap, timers, `esp-rtos`. Construct the *one* `FlashStorage` instance
    for the process lifetime (`esp_storage::FlashStorage::new` panics if
    called twice — it's wrapped in an async mutex (`infra::storage::SharedFlash`),
    promoted to `&'static` via `mk_static!` and shared by everything that
    touches flash).
-2. Check the BOOT button (GPIO0): held 5s at boot → erase stored config →
+2. Check the BOOT button (GPIO9): held 5s at boot → erase stored config →
    provisioning mode (`infra::reset_button`).
-3. Load config + persisted gate state, then spawn the gate task and one
-   `physical::inputs` task per GPIO input — **before and independent of any
-   networking**. Local control (buttons, radio, wind guard, light barriers)
-   must never depend on Wi-Fi/MQTT, and also runs in provisioning mode.
+3. Load config + persisted gate state, then spawn the gate task, the
+   warning light task, `physical::inputs::task` (all eight inputs) and the
+   current sampling — **before and independent of any networking**. Local
+   control (buttons, radio, wind guard, light barriers) must never depend
+   on Wi-Fi/MQTT, and also runs in provisioning mode.
 4. No config (or blank SSID) → `run_provisioning_mode`: bring up a Wi-Fi AP +
    DHCP server + `picoserve` HTTP form (`infra::provisioning_http`), wait for
    a submitted config, save it, then `esp_hal::system::software_reset()` to
@@ -116,9 +135,11 @@ gate settings, and spawns every Embassy task.
    forever), the MQTT client task, the MQTT handler and HA discovery. Nothing
    here is awaited by local control; failures are logged, never `expect`ed.
 
-GPIO pin numbers and input polarity are hardcoded in `main.rs`; gate timing
-(per-leaf run times and initial delays, end-stop overrun, reverse pause)
-lives in `physical::gate_config` as compile-time constants. The panic
+GPIO numbers are in `main.rs`, expander pins and what each input is in
+`physical::board`; gate timing (per-leaf run times and initial delays,
+end-stop overrun, reverse pause, relay settle time, which direction the
+direction relay selects) lives in `physical::gate_config` as compile-time
+constants. The panic
 handler reboots the chip rather than hanging.
 
 ### MQTT: transport vs. meaning
@@ -165,6 +186,18 @@ task that persists each settled `Snapshot` to flash.
   a single task loop — intentionally the only place that touches the two
   `Motor` instances, so there's one linear sequence of "start,
   wait-or-get-interrupted, settle" per command.
+- `gate_core::Motor` switches its motor through `MotorRelays`
+  (`gate_core::relays`): the board's `PowerDirection` (power relay + a
+  changeover direction relay behind it) never switches the direction relay
+  under load or within `RELAY_SETTLE` of the power relay opening, closes
+  the power relay only `RELAY_SETTLE` after the direction relay switched,
+  and releases the direction relay once the gate is idle (`tidy`, from the
+  idle wait in `Gate::step`). Hence `Motor::try_start` may say "not yet,
+  at t" and `Gate::drive` keeps that leaf `Waiting` until then; closing
+  (direction relay energized) starts `RELAY_SETTLE` later.
+  `OpenClose` (one relay per direction) is what most gate tests use.
+  Relay sequences on the board's relays are in
+  `gate-core/src/gate/relay_tests.rs`.
 - `gate_core::Motor` tracks one leaf's position (0..255) as a
   time-based estimate (energize a relay, record `Instant`, derive travelled
   distance from elapsed time on `settle()`, separately for open/close run
@@ -187,7 +220,8 @@ task that persists each settled `Snapshot` to flash.
   → open; open → close; stopped mid-travel → opposite of last direction).
 - Motor current monitoring (`gate_core::current`, enabled with
   `Gate::with_current_monitoring(gate_config::CURRENT_LIMITS)`): one
-  SCT-013 clamp per leaf on GPIO1/2 (ADC1). `physical::current` samples at
+  ACS724 hall sensor per motor, divided to 1.25 V ± 50 mV/A, on GPIO0/1
+  (ADC1). `physical::current` samples at
   500 Hz, makes an RMS value (`RmsWindow`) every 100 ms and feeds it to
   `Controls::current_sample`; while both motors are off it only measures
   one window per second (so the CPU can sleep). Inside `Gate::drive` a
@@ -197,7 +231,7 @@ task that persists each settled `Snapshot` to flash.
   position to the exact end), elsewhere an obstacle (both stop, `obstacle`
   flag set, then `Gate::run` backs off once with `drive(opposite,
   Some(obstacle_reverse))`, where a leaf skips its initial delay if the
-  other one doesn't move). `SensorCheck` distrusts a clamp that reads
+  other one doesn't move). `SensorCheck` distrusts a sensor that reads
   current with its motor off; that leaf then runs on time alone.
   Travel times are learned per leaf and direction (`Motor::learn`,
   `Gate::travel_times`). Only a whole travel counts: one that started at
@@ -223,21 +257,36 @@ task that persists each settled `Snapshot` to flash.
 - `set_barrier_bypass` (MQTT switch, or a press on the IN7 input) arms a
   one-shot bypass: the next movement that energizes a motor ignores both
   light barriers, then the bypass clears itself. It is never persisted.
-- `gate_core::warning_light` (own task, `LAMP_BLINK` = GPIO21) blinks while
-  the gate moves (incl. initial delays) and as long as the bypass is armed.
+- `gate_core::warning_light` (own task, SSR1 = output expander P4) blinks
+  while the gate moves (incl. initial delays) and as long as the bypass is
+  armed. SSR2..SSR4 (P5..P7) are spare outputs, MQTT switches
+  (`Command::SetOutput`, `physical::outputs`), off after every boot.
 - After every command settles (completes or is interrupted), position and
   wind-lock state are re-derived, published to MQTT (retained), and persisted
   to flash if changed (`infra::storage::{save_gate_state,load_gate_state}`) —
   so a power loss never loses track of leaf position or an engaged wind lock.
 
+### The I/O expanders (`gate_core::expander`, `physical::board`)
+
+Every relay/triac and input sits behind a TCA9554 on the one I2C bus
+(`board::SharedI2c`: every transaction inside a critical section, so the
+panic handler can still use the bus). `OutputBank` (the static
+`board::OUTPUTS`) keeps a shadow of the output register and hands out
+`ExpanderPin`s (`OutputPin<Error = Infallible>`); a write that fails three
+times releases all pins (`RELEASE_ALL`) and panics, i.e. reboots.
+`physical::inputs::task` reads the input port every 10 ms while anything
+is being debounced, else waits for the expander's interrupt (GPIO3, or 1 s),
+and feeds `gate_core::InputBank`, which turns samples into presses (edge
+inputs, debounced: 5 stable samples) and level changes (light barriers,
+undebounced), and makes the level inputs active (= barrier broken) after 5
+failed reads in a row.
+
 ### Adding a new physical input
 
-Use `physical::inputs::edge_task` (fires `action: fn()` once per press,
-debounced by `gate_core::Debouncer`: press and release must each be stable
-for 50ms — for buttons/pulses) or `level_task` (calls `setter: fn(bool)` on
-every level change, no debounce — for continuously-monitored state like the
-light barriers). Both are active-low with an internal pull-up by convention;
-spawn them from `run_station_mode` in `main.rs` alongside the existing ones.
+IN8 (expander P7) is free: give it an `InputKind` in `board::INPUT_KINDS`
+(`Edge` for buttons/pulses, `Level` for continuously-monitored state) and
+route it in `physical::inputs::{pressed, level}`. All inputs are active
+while current flows (the optocoupler pulls the pin low).
 
 ### Flash storage (`infra::storage`)
 
