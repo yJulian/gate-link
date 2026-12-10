@@ -9,7 +9,7 @@ use std::time::Duration as StdDuration;
 use embassy_futures::poll_once;
 use embassy_time::Duration;
 use embedded_hal::digital::{ErrorType, OutputPin};
-use gate_core::{Gate, LeafTiming, Motor};
+use gate_core::{Gate, LeafTiming, Motor, OpenClose};
 
 use super::*;
 
@@ -35,11 +35,10 @@ const TIMING: LeafTiming = LeafTiming {
     close_duration: Duration::from_secs(15),
 };
 
-fn gate(controls: &Controls, position: u8) -> Gate<'_, Relay> {
+fn gate(controls: &Controls, position: u8) -> Gate<'_, OpenClose<Relay>> {
     let motor = || {
         Motor::new(
-            Relay,
-            Relay,
+            OpenClose::new(Relay, Relay),
             TIMING,
             Duration::from_secs(1),
             Duration::from_secs(1),
@@ -51,7 +50,7 @@ fn gate(controls: &Controls, position: u8) -> Gate<'_, Relay> {
 
 /// Delivers one MQTT message and lets the gate react to it (without any
 /// simulated time passing).
-fn deliver(controls: &Controls, gate: &mut Gate<'_, Relay>, topic: &str, payload: &str) {
+fn deliver(controls: &Controls, gate: &mut Gate<'_, OpenClose<Relay>>, topic: &str, payload: &str) {
     Command::parse(topic, payload.as_bytes())
         .unwrap()
         .apply(controls);
@@ -89,6 +88,21 @@ fn parses_every_command() {
             "OFF",
             Command::SetBarrierBypass(false),
         ),
+        (
+            "mqtt_gate/output2/set",
+            "ON",
+            Command::SetOutput(Output::Ssr2, true),
+        ),
+        (
+            "mqtt_gate/output3/set",
+            "OFF",
+            Command::SetOutput(Output::Ssr3, false),
+        ),
+        (
+            "mqtt_gate/output4/set",
+            "ON",
+            Command::SetOutput(Output::Ssr4, true),
+        ),
     ];
     for (topic, payload, expected) in cases {
         assert_eq!(Command::parse(topic, payload.as_bytes()), Ok(expected));
@@ -112,6 +126,33 @@ fn rejects_unknown_topics_and_payloads() {
         Command::parse(BARRIER_BYPASS_COMMAND_TOPIC, b"TOGGLE"),
         Err(CommandError::UnknownPayload)
     );
+    assert_eq!(
+        Command::parse("mqtt_gate/output2/set", b"on"),
+        Err(CommandError::UnknownPayload)
+    );
+    assert_eq!(
+        Command::parse("mqtt_gate/output1/set", b"ON"),
+        Err(CommandError::UnknownTopic)
+    );
+}
+
+#[test]
+fn an_output_command_leaves_the_gate_alone() {
+    let controls = Controls::new();
+    Command::SetOutput(Output::Ssr2, true).apply(&controls);
+    assert_eq!(state_messages(&controls), state_messages(&Controls::new()));
+}
+
+#[test]
+fn output_states_are_published_per_output() {
+    assert_eq!(
+        output_messages([false, true, false]),
+        [
+            ("mqtt_gate/output2/state", "OFF"),
+            ("mqtt_gate/output3/state", "ON"),
+            ("mqtt_gate/output4/state", "OFF"),
+        ]
+    );
 }
 
 #[test]
@@ -134,6 +175,7 @@ fn state_after_boot() {
             (COVER_STATE_TOPIC, "closed"),
             (WIND_STATE_TOPIC, "OFF"),
             (BARRIER_BYPASS_STATE_TOPIC, "OFF"),
+            (OBSTACLE_STATE_TOPIC, "OFF"),
         ]
     );
 }

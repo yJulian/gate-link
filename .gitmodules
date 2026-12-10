@@ -1,0 +1,3 @@
+[submodule "pcb"]
+	path = pcb
+	url = git@github.com:yJulian/gatelink-cad.git

@@ -21,6 +21,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::net::IpAddr;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_net::dns::DnsQueryType;
@@ -36,17 +37,18 @@ use mqtt_async_embedded::packet::QoS;
 use mqtt_async_embedded::transport::MqttTransport;
 
 use app_core::config::AppConfig;
-use app_core::mqtt::MQTT_BUFFER_SIZE;
+use app_core::mqtt::{COMMAND_TOPICS, MQTT_BUFFER_SIZE};
 
-const MAX_TOPICS: usize = 4;
+const MAX_TOPICS: usize = COMMAND_TOPICS.len();
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
 /// How many incoming messages/subscriptions may be queued before the producer
 /// has to wait.
 const QUEUE_DEPTH: usize = 8;
 /// How many outgoing messages are buffered; beyond that the oldest is dropped.
-/// Big enough for a full republish after reconnect (discovery + state).
-const OUTGOING_DEPTH: usize = 16;
+/// Big enough for a full republish after reconnect (discovery + state:
+/// 18 messages), with room to spare.
+const OUTGOING_DEPTH: usize = 32;
 const KEEP_ALIVE: Duration = Duration::from_secs(50);
 /// How often the connection loop wakes up to give `MqttClient::poll` a chance
 /// to send a due PINGREQ. Keep-alive + this must stay well below 1.5x keep-alive.
@@ -74,6 +76,8 @@ struct OutgoingMessage {
 static INCOMING: Channel<CriticalSectionRawMutex, IncomingMessage, QUEUE_DEPTH> = Channel::new();
 static OUTGOING: Channel<CriticalSectionRawMutex, OutgoingMessage, OUTGOING_DEPTH> = Channel::new();
 static CONNECTED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// Whether a broker connection is up right now (see [`is_connected`]).
+static IS_CONNECTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug)]
 pub struct Subscription {
@@ -128,6 +132,13 @@ pub fn publish(topic: impl Into<String>, payload: impl Into<Vec<u8>>, qos: QoS, 
             }
         }
     }
+}
+
+/// Whether the broker connection is up right now. For messages only worth
+/// sending live (measurements): queued while offline they'd only push out
+/// state that matters, and be stale by the time they're sent.
+pub fn is_connected() -> bool {
+    IS_CONNECTED.load(Ordering::Relaxed)
 }
 
 /// Waits until the next successful (re)connect to the broker, including
@@ -188,7 +199,9 @@ async fn resolve(stack: Stack<'_>, host: &str) -> Option<IpAddr> {
 #[embassy_executor::task]
 pub async fn task(stack: Stack<'static>, cfg: AppConfig) {
     loop {
-        if let Err(err) = run_once(stack, &cfg).await {
+        let result = run_once(stack, &cfg).await;
+        IS_CONNECTED.store(false, Ordering::Relaxed);
+        if let Err(err) = result {
             log::warn!("MQTT connection lost: {err}");
         }
         Timer::after(RECONNECT_DELAY).await;
@@ -241,6 +254,7 @@ async fn run_once(stack: Stack<'static>, cfg: &AppConfig) -> Result<(), &'static
     // Whatever piled up while offline is stale; the app republishes the
     // current state in response to CONNECTED.
     while OUTGOING.try_receive().is_ok() {}
+    IS_CONNECTED.store(true, Ordering::Relaxed);
     CONNECTED.signal(());
 
     loop {

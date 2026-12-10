@@ -8,59 +8,58 @@ use embassy_time::Duration;
 
 use super::*;
 use crate::motor::LeafTiming;
+use crate::relays::OpenClose;
 use crate::sim::{self, MockPin, PinLog, off, on};
 use crate::warning_light;
 
 /// Leaf A opens first and closes second, leaf B the other way round - the
 /// same shape as the installation's `gate_config`.
-const LEAF_A: LeafTiming = LeafTiming {
+pub(super) const LEAF_A: LeafTiming = LeafTiming {
     open_initial_delay: Duration::from_secs(0),
     open_duration: Duration::from_secs(15),
     close_initial_delay: Duration::from_secs(3),
     close_duration: Duration::from_secs(15),
 };
-const LEAF_B: LeafTiming = LeafTiming {
+pub(super) const LEAF_B: LeafTiming = LeafTiming {
     open_initial_delay: Duration::from_secs(3),
     open_duration: Duration::from_secs(15),
     close_initial_delay: Duration::from_secs(0),
     close_duration: Duration::from_secs(15),
 };
-const OVERRUN: Duration = Duration::from_secs(1);
-const REVERSE_PAUSE: Duration = Duration::from_secs(1);
+pub(super) const OVERRUN: Duration = Duration::from_secs(1);
+pub(super) const REVERSE_PAUSE: Duration = Duration::from_secs(1);
 
-const A_OPEN: &str = "A_open";
-const A_CLOSE: &str = "A_close";
-const B_OPEN: &str = "B_open";
-const B_CLOSE: &str = "B_close";
+pub(super) const A_OPEN: &str = "A_open";
+pub(super) const A_CLOSE: &str = "A_close";
+pub(super) const B_OPEN: &str = "B_open";
+pub(super) const B_CLOSE: &str = "B_close";
 
-const OPEN: u8 = 255;
-const CLOSED: u8 = 0;
+pub(super) const OPEN: u8 = 255;
+pub(super) const CLOSED: u8 = 0;
 
 /// Long enough for any single command in these tests to finish.
-const LIMIT: Duration = Duration::from_secs(60);
+pub(super) const LIMIT: Duration = Duration::from_secs(60);
 /// For steps that must complete without any time passing.
-const IMMEDIATELY: Duration = Duration::from_ticks(0);
+pub(super) const IMMEDIATELY: Duration = Duration::from_ticks(0);
 
 fn no_notify() {}
 
-fn gate<'c>(
+pub(super) fn gate<'c>(
     controls: &'c Controls,
     log: &PinLog,
     a_position: u8,
     b_position: u8,
     wind_locked: bool,
-) -> Gate<'c, MockPin> {
+) -> Gate<'c, OpenClose<MockPin>> {
     let a = Motor::new(
-        log.pin(A_OPEN),
-        log.pin(A_CLOSE),
+        OpenClose::new(log.pin(A_OPEN), log.pin(A_CLOSE)),
         LEAF_A,
         OVERRUN,
         REVERSE_PAUSE,
         a_position,
     );
     let b = Motor::new(
-        log.pin(B_OPEN),
-        log.pin(B_CLOSE),
+        OpenClose::new(log.pin(B_OPEN), log.pin(B_CLOSE)),
         LEAF_B,
         OVERRUN,
         REVERSE_PAUSE,
@@ -69,7 +68,7 @@ fn gate<'c>(
     Gate::new(controls, a, b, wind_locked, no_notify)
 }
 
-fn snapshot(a: u8, b: u8, wind_locked: bool) -> Snapshot {
+pub(super) fn snapshot(a: u8, b: u8, wind_locked: bool) -> Snapshot {
     Snapshot {
         leaf_a_position: a,
         leaf_b_position: b,
@@ -490,16 +489,14 @@ fn wind_lock_reset_mid_travel_is_announced_right_away() {
     let log = PinLog::new();
     let controls = Controls::new();
     let a = Motor::new(
-        log.pin(A_OPEN),
-        log.pin(A_CLOSE),
+        OpenClose::new(log.pin(A_OPEN), log.pin(A_CLOSE)),
         LEAF_A,
         OVERRUN,
         REVERSE_PAUSE,
         CLOSED,
     );
     let b = Motor::new(
-        log.pin(B_OPEN),
-        log.pin(B_CLOSE),
+        OpenClose::new(log.pin(B_OPEN), log.pin(B_CLOSE)),
         LEAF_B,
         OVERRUN,
         REVERSE_PAUSE,
@@ -694,16 +691,14 @@ fn state_is_announced_at_boot_on_start_and_after_settling() {
     let controls = Controls::new();
     NOTIFICATIONS.store(0, Ordering::Relaxed);
     let a = Motor::new(
-        log.pin(A_OPEN),
-        log.pin(A_CLOSE),
+        OpenClose::new(log.pin(A_OPEN), log.pin(A_CLOSE)),
         LEAF_A,
         OVERRUN,
         REVERSE_PAUSE,
         CLOSED,
     );
     let b = Motor::new(
-        log.pin(B_OPEN),
-        log.pin(B_CLOSE),
+        OpenClose::new(log.pin(B_OPEN), log.pin(B_CLOSE)),
         LEAF_B,
         OVERRUN,
         REVERSE_PAUSE,

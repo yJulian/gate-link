@@ -11,7 +11,9 @@ use mqtt_async_embedded::packet::{EncodePacket, Publish, QoS};
 use serde_json::{Map, Value};
 
 use super::*;
-use crate::mqtt::{Command, MQTT_BUFFER_SIZE, state_messages};
+use crate::mqtt::{
+    Command, MQTT_BUFFER_SIZE, Output, current_messages, output_messages, state_messages,
+};
 
 fn entities() -> Vec<(&'static str, Map<String, Value>)> {
     configs("1.2.3")
@@ -56,7 +58,7 @@ fn config_topics_follow_the_discovery_scheme() {
         assert_eq!(parts.len(), 4, "{topic}");
         assert_eq!(parts[0], "homeassistant");
         assert!(
-            ["cover", "binary_sensor", "switch", "button"].contains(&parts[1]),
+            ["cover", "binary_sensor", "switch", "button", "sensor"].contains(&parts[1]),
             "{topic}"
         );
         assert_eq!(parts[3], "config");
@@ -92,10 +94,20 @@ fn every_command_ha_can_send_is_understood() {
                 ("payload_stop", Command::Stop),
             ],
             "button" => &[("payload_press", Command::ResetWindLock)],
-            "switch" => &[
+            "switch" if command_topic == BARRIER_BYPASS_COMMAND_TOPIC => &[
                 ("payload_on", Command::SetBarrierBypass(true)),
                 ("payload_off", Command::SetBarrierBypass(false)),
             ],
+            "switch" => {
+                let output = Output::ALL
+                    .into_iter()
+                    .find(|o| OUTPUT_COMMAND_TOPICS[o.index()] == command_topic)
+                    .unwrap_or_else(|| panic!("{topic}: unknown switch"));
+                &[
+                    ("payload_on", Command::SetOutput(output, true)),
+                    ("payload_off", Command::SetOutput(output, false)),
+                ]
+            }
             other => panic!("unexpected command entity {other}"),
         };
         for (key, command) in expected {
@@ -108,7 +120,7 @@ fn every_command_ha_can_send_is_understood() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 6);
+    assert_eq!(checked, 12);
 }
 
 #[test]
@@ -116,13 +128,17 @@ fn every_state_topic_is_published_with_values_ha_understands() {
     let controls = Controls::new();
     controls.set_barrier_bypass(true);
     controls.wind_trigger();
-    let published = state_messages(&controls);
+    let mut published = state_messages(&controls).to_vec();
+    published.extend(output_messages([true, false, true]));
 
     let mut checked = 0;
     for (topic, config) in entities() {
         let Some(state_topic) = text(&config, "state_topic") else {
             continue;
         };
+        if topic.split('/').nth(1) == Some("sensor") {
+            continue; // numeric, see the test below
+        }
         let (_, value) = published
             .iter()
             .find(|(t, _)| *t == state_topic)
@@ -144,7 +160,37 @@ fn every_state_topic_is_published_with_values_ha_understands() {
         );
         checked += 1;
     }
-    assert_eq!(checked, 3);
+    assert_eq!(checked, 7);
+}
+
+#[test]
+fn every_current_sensor_is_published_as_a_number_in_its_unit() {
+    let controls = Controls::new();
+    controls.current_sample(gate_core::Leaf::A, 1234);
+    controls.current_sample(gate_core::Leaf::B, 1999);
+    let published = current_messages(&controls);
+
+    let mut checked = 0;
+    for (topic, config) in entities() {
+        if topic.split('/').nth(1) != Some("sensor") {
+            continue;
+        }
+        assert_eq!(text(&config, "unit_of_measurement"), Some("A"), "{topic}");
+        assert_eq!(text(&config, "device_class"), Some("current"), "{topic}");
+        let state_topic = text(&config, "state_topic").unwrap();
+        let (_, value) = published
+            .iter()
+            .find(|(t, _)| *t == state_topic)
+            .unwrap_or_else(|| panic!("{topic}: {state_topic} is never published"));
+        let amps: f64 = value
+            .parse()
+            .unwrap_or_else(|_| panic!("{topic}: {value:?}"));
+        assert!(amps > 1.0, "{topic}: {amps}");
+        checked += 1;
+    }
+    assert_eq!(checked, 2);
+    assert_eq!(published[0].1, "1.23");
+    assert_eq!(published[1].1, "2.00");
 }
 
 #[test]

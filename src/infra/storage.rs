@@ -10,7 +10,7 @@
 //! these functions rather than each function constructing its own.
 
 use app_core::config::AppConfig;
-use app_core::storage::{GateState, Store};
+use app_core::storage::{GateState, LearnedTravelTimes, Store};
 use embassy_embedded_hal::adapter::BlockingAsync;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
@@ -99,6 +99,29 @@ pub async fn save_gate_state(
 ) -> Result<(), StorageError> {
     let mut scratch = [0u8; PARTITION_TABLE_SCRATCH_LEN];
     open(flash, &mut scratch)?.save_gate_state(state).await?;
+    Ok(())
+}
+
+/// Loads the travel times learned from the motor current, if any.
+pub async fn load_travel_times(flash: &mut FlashStorage<'_>) -> Option<LearnedTravelTimes> {
+    let mut scratch = [0u8; PARTITION_TABLE_SCRATCH_LEN];
+    let mut store = open(flash, &mut scratch)
+        .inspect_err(|err| log::warn!("app_cfg partition lookup failed: {err:?}"))
+        .ok()?;
+    store
+        .load_travel_times()
+        .await
+        .inspect_err(|err| log::warn!("Reading learned travel times failed: {err:?}"))
+        .ok()
+        .flatten()
+}
+
+pub async fn save_travel_times(
+    flash: &mut FlashStorage<'_>,
+    times: &LearnedTravelTimes,
+) -> Result<(), StorageError> {
+    let mut scratch = [0u8; PARTITION_TABLE_SCRATCH_LEN];
+    open(flash, &mut scratch)?.save_travel_times(times).await?;
     Ok(())
 }
 

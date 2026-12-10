@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gate Link – Emulator</title>
+<style>
+  :root {
+    --bg: #f4f5f7; --panel: #fff; --ink: #1d2330; --muted: #6b7280; --line: #e3e6eb;
+    --open: #1f9d55; --close: #d97706; --idle: #9aa3af; --stop: #dc2626; --lamp: #facc15;
+    --a: #2563eb; --b: #9333ea;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.4 system-ui, sans-serif; background: var(--bg); color: var(--ink); }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 10px 16px;
+           background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 2; }
+  header h1 { font-size: 16px; margin: 0 8px 0 0; }
+  .clock { font-variant-numeric: tabular-nums; font-weight: 600; min-width: 90px; }
+  .badge { padding: 2px 8px; border-radius: 10px; font-size: 12px; background: var(--line); }
+  .badge.warn { background: #fee2e2; color: #991b1b; }
+  .grow { flex: 1; }
+  main { display: grid; grid-template-columns: minmax(420px, 1.2fr) minmax(360px, 1fr); gap: 14px; padding: 14px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+  section h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 10px; }
+  .col { display: flex; flex-direction: column; gap: 14px; }
+  button { font: inherit; padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px; background: #fff;
+           cursor: pointer; user-select: none; touch-action: none; }
+  button:hover { background: #f0f2f5; }
+  button.on { background: var(--ink); color: #fff; border-color: var(--ink); }
+  button.held { background: var(--close); color: #fff; border-color: var(--close); }
+  button.alarm { background: var(--stop); color: #fff; border-color: var(--stop); }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .inputs { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; }
+  .inputs button { text-align: left; padding: 8px 10px; }
+  .inputs small { display: block; color: var(--muted); font-size: 11px; }
+  .inputs button.on small, .inputs button.held small { color: #e5e7eb; }
+  svg { width: 100%; height: auto; display: block; }
+  .relays { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 8px; }
+  .led { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+  .led i { width: 12px; height: 12px; border-radius: 50%; background: var(--line); display: inline-block; }
+  .led.open i { background: var(--open); box-shadow: 0 0 6px var(--open); }
+  .led.close i { background: var(--close); box-shadow: 0 0 6px var(--close); }
+  .led.lamp i { background: var(--lamp); box-shadow: 0 0 10px var(--lamp); }
+  .leaves { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .leaf { border: 1px solid var(--line); border-radius: 6px; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+  .leaf h3 { margin: 0; font-size: 14px; display: flex; justify-content: space-between; }
+  .leaf label { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; }
+  .leaf input[type=number] { width: 70px; font: inherit; padding: 3px 6px; }
+  .leaf select { font: inherit; padding: 3px 6px; }
+  .bar { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; }
+  .bar > div { height: 100%; background: var(--idle); width: 0; }
+  .amps { font-variant-numeric: tabular-nums; font-weight: 600; }
+  canvas { width: 100%; height: 160px; display: block; }
+  .legend { display: flex; gap: 14px; font-size: 12px; color: var(--muted); }
+  .legend b { display: inline-block; width: 14px; height: 3px; vertical-align: middle; margin-right: 4px; }
+  pre { margin: 0; height: 260px; overflow: auto; background: #0f172a; color: #d1d5db; padding: 8px 10px;
+        border-radius: 6px; font: 12px/1.45 ui-monospace, monospace; white-space: pre-wrap; }
+  pre .warn { color: #fbbf24; } pre .err { color: #f87171; } pre .emu { color: #64748b; }
+  table { border-collapse: collapse; width: 100%; font-size: 12px; }
+  td { border-top: 1px solid var(--line); padding: 3px 6px; vertical-align: top; word-break: break-all; }
+  td:first-child { color: var(--muted); white-space: nowrap; word-break: normal; }
+  .hint { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Gate Link · Emulator</h1>
+  <span class="clock" id="clock">–</span>
+  <span class="badge" id="boots"></span>
+  <div class="row" id="speeds"></div>
+  <button id="reset" title="Chip-Reset: der ESP startet neu, sein Flash bleibt">Chip-Reset</button>
+  <span class="badge warn" id="behind" hidden>Emulator kommt nicht hinterher</span>
+  <span class="badge warn" id="late" hidden></span>
+  <span class="grow"></span>
+  <span class="badge" id="conn">verbinde …</span>
+</header>
+<main>
+  <div class="col">
+    <section>
+      <h2>Tor (Draufsicht, echte Stellung)</h2>
+      <svg viewBox="0 0 600 300" id="gate">
+        <rect x="0" y="230" width="600" height="70" fill="#e8eaee"/>
+        <text x="300" y="275" text-anchor="middle" fill="#9aa3af" font-size="13">Straße</text>
+        <text x="300" y="30" text-anchor="middle" fill="#9aa3af" font-size="13">Hof</text>
+        <rect x="40" y="215" width="24" height="24" fill="#6b7280"/>
+        <rect x="536" y="215" width="24" height="24" fill="#6b7280"/>
+        <g id="leafA"><line id="lineA" x1="52" y1="227" x2="296" y2="227" stroke-width="12" stroke-linecap="round"/>
+          <text id="obsA" font-size="22" fill="#dc2626" text-anchor="middle" visibility="hidden">✖</text></g>
+        <g id="leafB"><line id="lineB" x1="548" y1="227" x2="304" y2="227" stroke-width="12" stroke-linecap="round"/>
+          <text id="obsB" font-size="22" fill="#dc2626" text-anchor="middle" visibility="hidden">✖</text></g>
+        <text id="labA" font-size="13" fill="#1d2330">A</text>
+        <text id="labB" font-size="13" fill="#1d2330">B</text>
+        <circle id="lampDot" cx="300" cy="200" r="11" fill="#e5e7eb" stroke="#9aa3af"/>
+        <line id="beam1" x1="20" y1="252" x2="580" y2="252" stroke="#dc2626" stroke-width="2" stroke-dasharray="6 5" visibility="hidden"/>
+        <line id="beam2" x1="20" y1="205" x2="580" y2="205" stroke="#dc2626" stroke-width="2" stroke-dasharray="6 5" visibility="hidden"/>
+      </svg>
+      <div class="relays" id="relays"></div>
+    </section>
+    <section>
+      <h2>Eingänge</h2>
+      <div class="inputs" id="inputs"></div>
+      <p class="hint">Taster: gedrückt halten wie in echt (kurzer Klick = 250 ms). Lichtschranken: Klick schaltet um.
+        Zeiten laufen in emulierter Zeit – bei 10× ist ein 0,5-s-Druck 5 s lang.</p>
+    </section>
+    <section>
+      <h2>Flügel (die physische Welt)</h2>
+      <div class="leaves" id="leaves"></div>
+    </section>
+  </div>
+  <div class="col">
+    <section>
+      <h2>Motorstrom (letzte 60 s)</h2>
+      <canvas id="chart" width="600" height="160"></canvas>
+      <div class="legend"><span><b style="background:var(--a)"></b>Flügel A</span><span><b style="background:var(--b)"></b>Flügel B</span>
+        <span>gestrichelt: Laufstrom 1 A / Blockierstrom 1,9 A im Modell</span></div>
+    </section>
+    <section id="mqttSection" hidden>
+      <h2>MQTT <span class="hint" id="mqttPort"></span></h2>
+      <div class="row" id="mqttButtons"></div>
+      <table style="margin-top:10px"><tbody id="mqttState"></tbody></table>
+      <details style="margin-top:8px"><summary class="hint">Alle Nachrichten</summary>
+        <pre id="mqttLog" style="height:180px"></pre></details>
+    </section>
+    <section>
+      <h2>Firmware-Log</h2>
+      <div class="row" style="margin-bottom:6px">
+        <label class="hint"><input type="checkbox" id="fwOnly" checked> nur Firmware-Meldungen</label>
+        <span class="grow"></span><button id="clearLog">Leeren</button>
+      </div>
+      <pre id="log"></pre>
+    </section>
+  </div>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const send = (cmd) => fetch("/api/command", {method: "POST", body: JSON.stringify(cmd)});
+let meta = null, logFrom = 0, mqttFrom = 0, last = null, editing = new Set();
+const allLog = [];
+
+const SPEEDS = [["Pause", 0], ["½×", 0.5], ["1×", 1], ["2×", 2], ["5×", 5], ["10×", 10]];
+for (const [label, speed] of SPEEDS) {
+  const b = document.createElement("button");
+  b.textContent = label; b.dataset.speed = speed;
+  b.onclick = () => send(speed ? {cmd: "sim", speed, paused: false} : {cmd: "sim", paused: true});
+  $("speeds").appendChild(b);
+}
+$("reset").onclick = () => send({cmd: "sim", reset: true});
+
+const RELAYS = [["A_OPEN", "A auf", "open"], ["A_CLOSE", "A zu", "close"], ["B_OPEN", "B auf", "open"], ["B_CLOSE", "B zu", "close"],
+                ["A_PWR", "K1 A Strom", "open"], ["A_DIR", "K2 A Richtung", "close"],
+                ["B_PWR", "K3 B Strom", "open"], ["B_DIR", "K4 B Richtung", "close"],
+                ["SSR2", "SSR2", "lamp"], ["SSR3", "SSR3", "lamp"], ["SSR4", "SSR4", "lamp"]];
+for (const [key, label] of RELAYS) {
+  $("relays").insertAdjacentHTML("beforeend", `<span class="led" id="led_${key}"><i></i>${label}</span>`);
+}
+$("relays").insertAdjacentHTML("beforeend", `<span class="led" id="led_lamp"><i></i>Warnleuchte</span>`);
+
+function buildInputs() {
+  for (const inp of meta.inputs) {
+    const b = document.createElement("button");
+    b.id = "in_" + inp.name;
+    b.innerHTML = `${inp.label}<small>${inp.kind === "toggle" ? "frei" : "loslassen"}</small>`;
+    if (inp.kind === "toggle") {
+      b.onclick = () => send({cmd: "input", name: inp.name, action: "toggle"});
+    } else {
+      let downAt = 0;
+      const up = () => {
+        if (!downAt) return;
+        const held = performance.now() - downAt; downAt = 0;
+        // A click shorter than the firmware's debounce would be ignored.
+        setTimeout(() => send({cmd: "input", name: inp.name, action: "up"}), Math.max(0, 250 - held));
+      };
+      b.addEventListener("pointerdown", (e) => {
+        if (e.pointerId !== undefined) b.setPointerCapture(e.pointerId);
+        downAt = performance.now();
+        send({cmd: "input", name: inp.name, action: "down"});
+      });
+      b.addEventListener("pointerup", up);
+      b.addEventListener("pointercancel", up);
+    }
+    $("inputs").appendChild(b);
+  }
+}
+
+function buildLeaves() {
+  for (const name of ["A", "B"]) {
+    $("leaves").insertAdjacentHTML("beforeend", `
+      <div class="leaf">
+        <h3>Flügel ${name} <span class="amps" id="amps${name}">0.00 A</span></h3>
+        <div class="bar"><div id="bar${name}"></div></div>
+        <label>Stellung (von Hand) <input type="range" id="pos${name}" min="0" max="100" step="1"></label>
+        <label>Echte Laufzeit [s] <input type="number" id="travel${name}" min="1" max="60" step="0.5"></label>
+        <label>Stromsensor <select id="clamp${name}">
+          <option value="ok">ok</option><option value="missing">kein Signal</option>
+          <option value="faulty">defekt (1 A bei Motor aus)</option></select></label>
+        <button id="obstacle${name}">Hindernis in den Weg stellen</button>
+      </div>`);
+    const pos = $("pos" + name), travel = $("travel" + name), clamp = $("clamp" + name);
+    for (const el of [pos, travel]) {
+      el.onfocus = el.onpointerdown = () => editing.add(el.id);
+      el.onblur = () => editing.delete(el.id);
+    }
+    pos.onchange = () => { send({cmd: "leaf", leaf: name, position: pos.value / 100}); editing.delete(pos.id); };
+    travel.onchange = () => send({cmd: "leaf", leaf: name, travel_ms: travel.value * 1000});
+    clamp.onchange = () => send({cmd: "leaf", leaf: name, clamp: clamp.value});
+    $("obstacle" + name).onclick = () => {
+      const leaf = last && last.leaves.find((l) => l.name === name);
+      send({cmd: "leaf", leaf: name, obstacle: !(leaf && leaf.obstacle)});
+    };
+  }
+}
+
+function buildMqtt() {
+  if (!meta.mqtt) return;
+  $("mqttSection").hidden = false;
+  $("mqttPort").textContent = `Broker 127.0.0.1:${meta.mqtt_port} – z. B. für MQTT Explorer`;
+  const buttons = [["open", "Öffnen"], ["close", "Schließen"], ["stop", "Stopp"],
+                   ["bypass_on", "Bypass an"], ["bypass_off", "Bypass aus"], ["reset_wind", "Wind-Reset"],
+                   ["out2_on", "SSR2 an"], ["out2_off", "SSR2 aus"], ["out3_on", "SSR3 an"],
+                   ["out3_off", "SSR3 aus"], ["out4_on", "SSR4 an"], ["out4_off", "SSR4 aus"]];
+  for (const [name, label] of buttons) {
+    const b = document.createElement("button"); b.textContent = label;
+    b.onclick = () => send({cmd: "mqtt", name});
+    $("mqttButtons").appendChild(b);
+  }
+}
+
+function leafColor(leaf) {
+  return leaf.open_relay ? "var(--open)" : leaf.close_relay ? "var(--close)" : "var(--idle)";
+}
+
+function drawGate(s) {
+  const L = 244;
+  for (const leaf of s.leaves) {
+    const left = leaf.name === "A";
+    const px = left ? 52 : 548, py = 227;
+    // Closed: across the drive; open: swung 90° into the yard.
+    const angle = leaf.position * Math.PI / 2;
+    const dx = Math.cos(angle) * L * (left ? 1 : -1), dy = -Math.sin(angle) * L;
+    const line = $("line" + leaf.name);
+    line.setAttribute("x2", px + dx); line.setAttribute("y2", py + dy);
+    line.setAttribute("stroke", leafColor(leaf));
+    const obs = $("obs" + leaf.name);
+    obs.setAttribute("x", px + dx * 0.7); obs.setAttribute("y", py + dy * 0.7 + 8);
+    obs.setAttribute("visibility", leaf.obstacle ? "visible" : "hidden");
+    const lab = $("lab" + leaf.name);
+    lab.setAttribute("x", px + dx * 0.45 + (left ? -4 : 4)); lab.setAttribute("y", py + dy * 0.45 - 10);
+  }
+  $("lampDot").setAttribute("fill", s.lamp ? "#facc15" : "#e5e7eb");
+  $("beam1").setAttribute("visibility", s.inputs.barrier1 ? "visible" : "hidden");
+  $("beam2").setAttribute("visibility", s.inputs.barrier2 ? "visible" : "hidden");
+}
+
+function drawChart(history) {
+  const c = $("chart"), ctx = c.getContext("2d");
+  const W = c.width = c.clientWidth * devicePixelRatio, H = c.height = 160 * devicePixelRatio;
+  ctx.clearRect(0, 0, W, H);
+  const maxA = 4, pad = 28 * devicePixelRatio;
+  const y = (a) => H - 6 - (H - 12) * Math.min(a, maxA) / maxA;
+  ctx.font = `${11 * devicePixelRatio}px system-ui`; ctx.fillStyle = "#9aa3af";
+  ctx.strokeStyle = "#e3e6eb"; ctx.lineWidth = 1;
+  for (let a = 0; a <= maxA; a++) {
+    ctx.beginPath(); ctx.moveTo(pad, y(a)); ctx.lineTo(W, y(a)); ctx.stroke();
+    ctx.fillText(a + " A", 2, y(a) + 4);
+  }
+  ctx.setLineDash([4, 4]);
+  for (const a of [1, 1.9]) { ctx.beginPath(); ctx.moveTo(pad, y(a)); ctx.lineTo(W, y(a)); ctx.stroke(); }
+  ctx.setLineDash([]);
+  if (!history.length) return;
+  const tEnd = history[history.length - 1][0], span = 60000;
+  const x = (t) => pad + (W - pad) * (1 - (tEnd - t) / span);
+  for (const [i, color] of [[1, "#2563eb"], [2, "#9333ea"]]) {
+    ctx.strokeStyle = color; ctx.lineWidth = 2 * devicePixelRatio; ctx.beginPath();
+    let started = false;
+    for (const p of history) {
+      if (tEnd - p[0] > span || p[0] > tEnd) { started = false; continue; }
+      started ? ctx.lineTo(x(p[0]), y(p[i])) : ctx.moveTo(x(p[0]), y(p[i])); started = true;
+    }
+    ctx.stroke();
+  }
+}
+
+function logLine(line) {
+  const span = document.createElement("span");
+  span.className = /WARN/.test(line) ? "warn" : /ERROR|panic/i.test(line) ? "err" : / - /.test(line) ? "" : "emu";
+  span.textContent = line + "\n";
+  return span;
+}
+
+function renderLog() {
+  const pre = $("log"), atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
+  pre.textContent = "";
+  const fwOnly = $("fwOnly").checked;
+  for (const line of allLog.slice(-800)) if (!fwOnly || / - /.test(line)) pre.appendChild(logLine(line));
+  if (atBottom) pre.scrollTop = pre.scrollHeight;
+}
+$("fwOnly").onchange = renderLog;
+$("clearLog").onclick = () => { allLog.length = 0; renderLog(); };
+
+const mqttLatest = new Map();
+function renderMqtt(msgs) {
+  if (!msgs || !msgs.length) return;
+  const pre = $("mqttLog");
+  for (const m of msgs) {
+    mqttLatest.set(m.topic, m.payload);
+    pre.appendChild(document.createTextNode(`${m.retained ? "R " : "  "}${m.topic}  ${m.payload}\n`));
+  }
+  pre.scrollTop = pre.scrollHeight;
+  const rows = [...mqttLatest].filter(([t]) => !t.startsWith("homeassistant/"))
+    .map(([t, p]) => `<tr><td>${t}</td><td>${p.replace(/</g, "&lt;")}</td></tr>`);
+  const configs = [...mqttLatest.keys()].filter((t) => t.startsWith("homeassistant/")).length;
+  rows.push(`<tr><td>Discovery</td><td>${configs} Konfigurationen</td></tr>`);
+  $("mqttState").innerHTML = rows.join("");
+}
+
+function render(s) {
+  const t = s.t_ms / 1000;
+  $("clock").textContent = `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, "0")}`;
+  $("boots").textContent = s.boots ? `${s.boots}× neu gestartet` : "erster Start";
+  for (const b of $("speeds").children) {
+    const sp = Number(b.dataset.speed);
+    b.classList.toggle("on", sp === 0 ? s.paused : (!s.paused && sp === s.speed));
+  }
+  $("behind").hidden = !s.behind;
+  $("late").hidden = !s.late; $("late").textContent = `${s.late} Eingaben verspätet`;
+  for (const [key, , kind] of RELAYS) $("led_" + key).className = "led" + (s.relays[key] ? " " + kind : "");
+  $("led_lamp").className = "led" + (s.lamp ? " lamp" : "");
+  for (const inp of meta.inputs) {
+    const b = $("in_" + inp.name), active = s.inputs[inp.name];
+    b.classList.toggle(inp.kind === "toggle" ? "alarm" : "held", active);
+    b.querySelector("small").textContent = inp.kind === "toggle" ? (active ? "unterbrochen" : "frei")
+                                                                 : (active ? "gedrückt" : "loslassen");
+  }
+  for (const leaf of s.leaves) {
+    const n = leaf.name;
+    $("amps" + n).textContent = leaf.amps.toFixed(2) + " A";
+    $("bar" + n).style.width = (leaf.position * 100).toFixed(1) + "%";
+    $("bar" + n).style.background = leafColor(leaf);
+    if (!editing.has("pos" + n)) $("pos" + n).value = Math.round(leaf.position * 100);
+    if (!editing.has("travel" + n) && document.activeElement !== $("travel" + n)) $("travel" + n).value = leaf.travel_ms / 1000;
+    if (document.activeElement !== $("clamp" + n)) $("clamp" + n).value = leaf.clamp;
+    const ob = $("obstacle" + n);
+    ob.textContent = leaf.obstacle ? "Hindernis entfernen" : "Hindernis in den Weg stellen";
+    ob.classList.toggle("alarm", leaf.obstacle);
+  }
+  drawGate(s);
+  drawChart(s.history);
+  if (s.log.length) { allLog.push(...s.log); if (allLog.length > 5000) allLog.splice(0, allLog.length - 5000); renderLog(); }
+  renderMqtt(s.mqtt);
+}
+
+async function poll() {
+  try {
+    const r = await fetch(`/api/state?log=${logFrom}&mqtt=${mqttFrom}`);
+    const s = await r.json();
+    logFrom = s.log_next; mqttFrom = s.mqtt_next; last = s;
+    if (s.t_ms !== undefined) render(s);
+    $("conn").textContent = "verbunden"; $("conn").className = "badge";
+  } catch (e) {
+    $("conn").textContent = "keine Verbindung"; $("conn").className = "badge warn";
+  }
+  setTimeout(poll, 100);
+}
+
+(async () => {
+  meta = await (await fetch("/api/meta")).json();
+  buildInputs(); buildLeaves(); buildMqtt();
+  poll();
+})();
+</script>
+</body>
+</html>
