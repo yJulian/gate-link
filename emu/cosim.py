@@ -5,7 +5,7 @@ process registers as one consumer that
 
 - holds the clock (TimeClaim): the chip only runs as far as we grant it, so a
   test is deterministic and as fast as the host allows - 20 s of gate travel
-  take well under that in wall time, and nothing ever fires late;
+  take well under that in wall time, and what is scheduled between two steps never fires late;
 - drives the input pins (GpioClaim.drive_pins): buttons, radio, wind sensor,
   light barriers - active-low, like the real board;
 - watches the relay/lamp outputs (GpioClaim.watch_pins): every edge arrives

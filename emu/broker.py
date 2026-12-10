@@ -9,13 +9,11 @@ Python packages.
 
 from __future__ import annotations
 
-import os
-import shutil
 import socket
 import subprocess
-import tempfile
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 
 from cosim import _die_with_parent, free_port
@@ -39,29 +37,42 @@ def _spawn(args, **kw) -> subprocess.Popen:
 class Broker:
     """mosquitto on 127.0.0.1:`port`, anonymous, no persistence.
     `restart()` keeps the port (the firmware's config names it) and drops
-    every retained message."""
+    every retained message.
+
+    Started without a config file, which is mosquitto's "local only mode":
+    exactly that. A config file of ours could not be read everywhere anyway:
+    Ubuntu 26.04's AppArmor profile confines mosquitto to /etc/mosquitto."""
 
     def __init__(self, port: int | None = None):
         self.port = port or free_port()
-        self._tmp = tempfile.mkdtemp(prefix="gate-mqtt-")
-        self._conf = os.path.join(self._tmp, "mosquitto.conf")
-        with open(self._conf, "w") as f:
-            f.write(f"listener {self.port} 127.0.0.1\nallow_anonymous true\npersistence false\n")
         self._proc = None
         self.start()
 
     def start(self):
-        self._proc = _spawn(
-            ["mosquitto", "-c", self._conf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        proc = self._proc = _spawn(
+            ["mosquitto", "-p", str(self.port)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
         )
+        log: deque[str] = deque(maxlen=20)  # its last words, if it fails
+
+        def drain():
+            with proc.stderr:
+                log.extend(proc.stderr)
+
+        pump = threading.Thread(target=drain, daemon=True)
+        pump.start()
         deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
+        while time.monotonic() < deadline and proc.poll() is None:
             try:
                 socket.create_connection(("127.0.0.1", self.port), timeout=0.2).close()
                 return
             except OSError:
                 time.sleep(0.05)
-        raise RuntimeError(f"mosquitto did not come up on port {self.port}")
+        self.stop()
+        pump.join(1)
+        raise RuntimeError(
+            f"mosquitto did not come up on port {self.port} (exit code {proc.returncode}):\n{''.join(log)}"
+        )
 
     def stop(self):
         if self._proc and self._proc.poll() is None:
@@ -83,7 +94,6 @@ class Broker:
 
     def close(self):
         self.stop()
-        shutil.rmtree(self._tmp, ignore_errors=True)
 
 
 class Subscriber:

@@ -40,7 +40,7 @@ from broker import Broker
 from cosim import EmulatorError
 from gate_emu import (
     A_CLOSE, A_DIR, A_OPEN, A_PWR, B_CLOSE, B_DIR, B_OPEN, B_PWR, SSR2, SSR3, SSR4, BARRIER1, BARRIER2, BOOT_BUTTON, BYPASS, SENSOR_A, SENSOR_B,
-    IMAGE, LAMP, PUSH_BUTTON, RADIO, WIND_RESET, WIND_SENSOR, GateEmu, LeafModel, MotorWorld,
+    IMAGE, LAMP, MAX_LATENESS_NS, PUSH_BUTTON, RADIO, WIND_RESET, WIND_SENSOR, GateEmu, LeafModel, MotorWorld,
 )
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -257,7 +257,7 @@ class Session:
             "lamp": emu.levels[LAMP],
             "inputs": {name: name in self.active for name in INPUTS},
             "leaves": leaves,
-            "late": emu.clock.get("events_fired_late", 0),
+            "late": emu.clock.get("events_fired_late", 0) if emu.clock.get("max_lateness_ns", 0) > MAX_LATENESS_NS else 0,
         }
         with self.lock:
             self.snapshot = snapshot

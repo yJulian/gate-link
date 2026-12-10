@@ -105,8 +105,10 @@ consumer (protocol: `proto/esp_cosim.proto` upstream, hand-encoded, with no
 protobuf dependency):
 
 - **TimeClaim:** the chip only runs as far as the test grants it. Runs are
-  deterministic and faster than real time, and a scheduled pin change never
-  fires late (`events_fired_late` is asserted to be 0).
+  deterministic and faster than real time, and a pin change scheduled
+  between two steps fires exactly on time. One sent in the middle of a step
+  (the expander's interrupt release) can be a microsecond or two late;
+  every test asserts it stays below `MAX_LATENESS_NS`.
 - **I2cClaim:** 0x20 (input expander) and 0x21 (output expander) on
   GPIO10/8. Every transaction arrives as a `BusRequest` at its exact
   emulated time (the chip stands still until `on_i2c` has answered).
