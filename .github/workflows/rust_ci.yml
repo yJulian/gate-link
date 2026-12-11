@@ -82,6 +82,9 @@ jobs:
           echo "${ESPFLASH_SHA256}  espflash-x86_64-unknown-linux-gnu.zip" | sha256sum -c
           unzip -o espflash-x86_64-unknown-linux-gnu.zip && install espflash "$HOME/.local/bin/"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          # The runner image also lists Microsoft's apt repository. Nothing here
+          # comes from it, but when it is down, `apt-get update` fails.
+          sudo find /etc/apt/sources.list.d -type f -exec grep -q packages.microsoft.com {} \; -delete
           sudo apt-get update -qq && sudo apt-get install -y -qq mosquitto mosquitto-clients
       - name: Run emulator tests
         run: emu/run.sh -v
