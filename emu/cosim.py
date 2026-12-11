@@ -199,6 +199,7 @@ class Emulator:
         chip: str = "esp32c6",
         quantum_ms: float = 10.0,
         hostfwd: dict[int, int] | None = None,
+        net_options: tuple[str, ...] = (),
         extra_args: tuple[str, ...] = (),
         analog_pins=(),
         i2c=None,
@@ -243,6 +244,7 @@ class Emulator:
                 "--net", ",".join(
                     ["user", "net=10.0.2.0/24"]
                     + [f"hostfwd=tcp:127.0.0.1:{h}-:{g}" for h, g in (hostfwd or {}).items()]
+                    + list(net_options)
                 ),
                 "--cosim-tcp", f"127.0.0.1:{port}",
                 "--control-tcp", f"127.0.0.1:{control_port}",

@@ -1,0 +1,10 @@
+{
+  "name": "gate-link-matter-controller",
+  "private": true,
+  "type": "module",
+  "description": "The Matter controller of emu/test_matter.py",
+  "dependencies": {
+    "@matter/main": "0.18.1",
+    "@matter/nodejs": "0.18.1"
+  }
+}

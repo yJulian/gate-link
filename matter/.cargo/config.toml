@@ -1,0 +1,17 @@
+# In addition to the repository's own .cargo/config.toml (cargo merges them):
+# the target, build-std and the log level come from there.
+[target.riscv32imac-unknown-none-elf]
+runner = "espflash flash --monitor --chip esp32c6 --partition-table ../partitions.csv"
+rustflags = [
+  # Size over speed for what the crypto only needs while pairing.
+  "--cfg", 'sha2_backend_soft="compact"',
+  "--cfg", 'aes_backend_soft="compact"',
+]
+
+[alias]
+# Host-side unit tests, like the repository's `test-core`.
+test-matter = [
+  "test", "-p", "matter-core",
+  "--target", "host-tuple",
+  "--config", 'unstable.build-std=["std", "test", "panic_unwind"]',
+]

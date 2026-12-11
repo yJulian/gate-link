@@ -7,6 +7,8 @@
 //! `esp_storage::FlashStorage::new` panics if constructed more than once, so a
 //! firmware must create exactly one at boot ([`share`]) and pass it around.
 
+use core::ops::Range;
+
 use embassy_embedded_hal::adapter::BlockingAsync;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
@@ -31,6 +33,7 @@ const PARTITION_TABLE_SCRATCH_LEN: usize = 512;
 pub enum StorageError {
     Partition(partitions::Error),
     PartitionNotFound,
+    Flash(FlashStorageError),
     Storage(sequential_storage::Error<partitions::Error>),
 }
 
@@ -110,6 +113,17 @@ impl Partition {
         let (region, offset) = find(&mut guard, label)?;
         let len = region.partition_size() as u32;
         Ok(Partition { flash, offset, len })
+    }
+
+    /// All of it.
+    pub fn range(&self) -> Range<u32> {
+        0..self.len
+    }
+
+    pub async fn erase_all(&mut self) -> Result<(), StorageError> {
+        NorFlash::erase(self, 0, self.len)
+            .await
+            .map_err(StorageError::Flash)
     }
 
     /// The absolute address of `offset..offset + len`, if it's all inside.
