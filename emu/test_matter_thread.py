@@ -14,7 +14,7 @@ import re
 import unittest
 
 import test_matter
-from gate_emu import A_OPEN, BOOT_BUTTON, HERE, PUSH_BUTTON
+from gate_emu import A_OPEN, HERE, PUSH_BUTTON
 from matter_controller import missing, pairing_code, run_until
 from test_matter import CLOSURE, DEVICE_TYPES, MOVING, STOPPED, TO_OPEN
 from thread_net import OT_CLI, Air, Announcer, OtNode, UdpRelay
@@ -36,12 +36,7 @@ class TestMatterThread(test_matter.MatterTestCase):
         self.air = Air(CHANNEL, sim_port)
         self.addCleanup(self.air.close)
         self.boot(*self.air.emu_args)
-        # A press of BOOT changes from Wi-Fi to Thread.
-        self.wait(lambda: self.matter.advertising, 10, "no Bluetooth advertising")
-        self.matter.advertising = None
-        n_log = len(self.emu.log())
-        self.emu.press(BOOT_BUTTON, 200)
-        self.wait(lambda: any("Matter over Thread" in l for l in self.emu.log()[n_log:]), 5, "still Wi-Fi")
+        self.assertTrue(self.emu.wait_for_log("Matter over Thread", 5000))
         self.wait(lambda: self.matter.advertising, 10, "no Bluetooth advertising")
         # Not earlier: a frame that the emulator has to deliver while the
         # firmware doesn't use its Thread radio blocks it for good.

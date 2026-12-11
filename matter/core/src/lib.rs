@@ -4,9 +4,10 @@
 //!
 //! - [`status`] - the gate's state as Matter sees it, and what to report
 //!   when it changes
-//! - [`closure`], [`switch`], [`current`] - the cluster handlers
+//! - [`closure`], [`switch`], [`current`], [`identify`] - the cluster
+//!   handlers
 //! - [`node`] - the endpoints, and all handlers put together
-//! - [`setup`] - this device's passcode and its choice of network
+//! - [`setup`] - this device's passcode
 
 #![cfg_attr(not(test), no_std)]
 #![recursion_limit = "256"]
@@ -17,6 +18,7 @@ use gate_core::{Controls, Output};
 
 pub mod closure;
 pub mod current;
+pub mod identify;
 pub mod node;
 pub mod setup;
 pub mod status;

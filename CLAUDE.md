@@ -14,8 +14,9 @@ sharing everything local (the `gate-board` crate):
 - the **MQTT firmware** (the root package, `src/`): Wi-Fi only, MQTT with HA
   MQTT Discovery, provisioned through its own hotspot;
 - the **Matter firmware** (`matter/`, a cargo workspace of its own): a Matter
-  device over **Wi-Fi or Thread**, commissioned over Bluetooth (see "The
-  Matter firmware" below).
+  device over **Wi-Fi or Thread** - chosen when building, `--features wifi`
+  or `--features thread` - commissioned over Bluetooth (see "The Matter
+  firmware" below).
 
 `no_std` Rust on Embassy (async executor via `esp-rtos`), targeting
 `riscv32imac-unknown-none-elf`.
@@ -49,7 +50,7 @@ cargo build --release              # what CI builds
 cargo fmt --all -- --check         # CI also runs this
 cargo clippy --all-features --workspace -- -D warnings   # CI: warnings are hard errors
 cargo test-core                    # CI: host unit tests of the root workspace's crates (alias, see below)
-(cd matter && cargo build --release)    # the Matter firmware; also fmt/clippy/`cargo test-matter` there, as CI does
+(cd matter && cargo build --release --features wifi)   # the Matter firmware (or `thread`); also fmt/clippy/`cargo test-matter` there, as CI does
 cargo run                          # builds + flashes + monitors via espflash (see .cargo/config.toml runner)
 emu/run.sh                         # builds the real image and runs it in esp-emu (>= 1.3.0), see below
 emu/matter.sh                      # the Matter image in esp-emu, commissioned by matter.js (needs node)
@@ -333,10 +334,18 @@ firmware gets none of its git dependencies and `[patch]`es: `rs-matter`
 `.cargo/config.toml` adds to the root one (runner with `../partitions.csv`,
 `cargo test-matter`).
 
-- `matter-core` is the node: endpoint 1 Closure (device type 0x0230,
-  ClosureControl: MoveTo open/closed, Stop), 2–4 the spare outputs, 5 the
-  barrier bypass, 6 the wind lock (OnOffPlugInUnit each), 7/8 the motor
-  currents (ElectricalSensor, ElectricalPowerMeasurement). Siblings get a
+- `matter-core` is the node (table in `node.rs`): endpoint 1 Closure
+  (device type 0x0230, ClosureControl: MoveTo open/closed, Stop), 2–4 the
+  spare outputs, 5 the barrier bypass, 6 the wind lock (OnOffPlugInUnit
+  each), 7 both motors (ElectricalSensor: Power Topology "whole node",
+  ElectricalPowerMeasurement with the summed current and current × 230 V as
+  power - there's no voltage sensor). 1–6 have Identify (blinks the warning
+  light: `Controls::identify`, latest request wins) and Groups, 2–6 Scenes
+  Management; only the outputs are registered as scenable
+  (`Switch::scenable`), so a scene never arms the bypass or touches the
+  wind lock. `node::Clusters` owns the handlers others borrow (Groups →
+  Identify, Scenes → the outputs); the firmware keeps it and the
+  `node::Scenes` table `'static`. Siblings get a
   manufacturer-namespace semantic tag with a label each: that's the name
   Home Assistant shows. `ClosureHandler::run` waits on the `Gate::changed`
   signal (the `Hooks`), diffs `Status` and reports every changed attribute of
@@ -345,21 +354,20 @@ firmware gets none of its git dependencies and `[patch]`es: `rs-matter`
   `CurrentErrorList` + an `OperationalError` event; the wind lock is
   MainState Protected and MoveTo answers InvalidInState.
 - `Setup` (flash record 4): passcode and discriminator, made up on the first
-  boot, and which network to ask for while uncommissioned. The pairing
+  boot. The pairing
   code and QR code are printed on the log at every uncommissioned boot.
-- `src/main.rs`: one image with Wi-Fi, Thread and Bluetooth
-  (`EmbassyAnyNetwork`; esp-radio only allows that behind its private
-  `__docs_build` feature, hence the exact version pin). Bluetooth is only
-  for commissioning. `select_net_type` picks what the saved networks are
-  for, else `Setup::network`; a short BOOT press while uncommissioned
-  switches it and reboots. BOOT held 5 s at boot erases the `matter`
+- `src/main.rs`: features `wifi` / `thread` (exactly one, else
+  `compile_error!`) pick the network: `EmbassyWifiNetwork` + `run_wifi`
+  or `EmbassyThreadNetwork` + `run_thread`, each with Bluetooth for
+  commissioning. (Both in one image would need esp-radio's private
+  `__docs_build`.) BOOT held 5 s at boot erases the `matter`
   partition (= factory reset; position, travel times and the setup code
   stay). Its KV store reads with `KV_BUF_SIZE` buffers: a smaller one can't
   read the fabrics back after a reboot. Device attestation uses the
   test certificates (`TEST_DEV_ATT`): an "uncertified device".
 - The RNG: the chip's TRNG needs ADC1, which the current sensors own, so it
   only seeds a ChaCha20 before the ADC is handed over.
-- `emu-radio` feature (`src/emu_radio.rs`): Thread over esp-emu's
+- `emu-radio` feature (implies `thread`; `src/emu_radio.rs`): Thread over esp-emu's
   replacement of the 802.15.4 driver, for `emu/test_matter_thread.py` only;
   **never flash that build**. It also commissions without concurrent
   Bluetooth (`run_no_coex`): the emulator hangs with both at once.

@@ -3,7 +3,7 @@
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use embassy_sync::signal::Signal;
-use gate_core::{Controls, Output};
+use gate_core::{Controls, Leaf, Output};
 use rs_matter::error::ErrorCode;
 
 use super::*;
@@ -232,19 +232,29 @@ fn each_switch_switches_its_own_thing() {
 }
 
 #[test]
-fn motor_currents_are_reported_per_leaf() {
+fn both_motor_currents_and_their_power_are_reported_together() {
     with_gate(|gate, _| {
         let before = Status::of(gate);
+        gate.controls.current_sample(Leaf::A, 900);
         gate.controls.current_sample(Leaf::B, 1250);
         let after = Status::of(gate);
-        assert_eq!(after.currents, [0, 1250]);
+        assert_eq!(after.current, 2150);
+        // At the mains voltage: 494.5 W.
+        assert_eq!(crate::current::power_mw(after.current), 494_500);
         assert_eq!(
             after.changed_attributes(&before).collect::<Vec<_>>(),
-            [(
-                CURRENT_ENDPOINTS[1],
-                CURRENT_CLUSTER.id,
-                Electrical::ActiveCurrent as AttrId
-            )]
+            [
+                (
+                    CURRENT_ENDPOINT,
+                    CURRENT_CLUSTER.id,
+                    Electrical::ActiveCurrent as AttrId
+                ),
+                (
+                    CURRENT_ENDPOINT,
+                    CURRENT_CLUSTER.id,
+                    Electrical::ActivePower as AttrId
+                ),
+            ]
         );
     });
 }

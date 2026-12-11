@@ -744,6 +744,47 @@ fn warning_light_blinks_while_barrier_bypass_is_armed() {
     assert_eq!(lamp_log.take(), [off(1500, LAMP)]);
 }
 
+#[test]
+fn warning_light_blinks_while_identifying() {
+    let clock = sim::reset_clock();
+    let log = PinLog::new();
+    let lamp_log = PinLog::new();
+    let controls = Controls::new();
+    let mut gate = gate(&controls, &log, CLOSED, CLOSED, false);
+    let mut lamp = Box::pin(warning_light(&controls, lamp_log.pin(LAMP), BLINK));
+
+    controls.identify(Duration::from_millis(1800));
+    assert!(clock.run_for(&mut lamp, Duration::from_secs(3)).is_none());
+    assert_eq!(
+        lamp_log.take(),
+        [
+            on(0, LAMP),
+            off(500, LAMP),
+            on(1000, LAMP),
+            off(1500, LAMP),
+            // Its time is up during this half period.
+        ]
+    );
+    assert!(!controls.identifying());
+
+    // Stopped early, and without moving the gate.
+    controls.identify(Duration::from_secs(10));
+    assert!(
+        clock
+            .run_for(&mut lamp, Duration::from_millis(700))
+            .is_none()
+    );
+    controls.identify(Duration::MIN);
+    assert!(clock.run_for(&mut lamp, Duration::from_secs(2)).is_none());
+    assert_eq!(lamp_log.take(), [on(3000, LAMP), off(3500, LAMP)]);
+    assert!(
+        clock
+            .run_for(&mut Box::pin(gate.step()), Duration::from_secs(1))
+            .is_none()
+    );
+    assert_eq!(log.take(), []);
+}
+
 static NOTIFICATIONS: AtomicUsize = AtomicUsize::new(0);
 
 fn count_notify() {

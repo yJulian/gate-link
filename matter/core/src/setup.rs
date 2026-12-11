@@ -1,6 +1,6 @@
 //! What this one device needs to be added to a Matter network: its own
-//! passcode and discriminator (made up at its first boot, kept in flash) and
-//! which network - Wi-Fi or Thread - to ask for.
+//! passcode and discriminator, made up at its first boot and kept in flash.
+//! (Which network it asks for, Wi-Fi or Thread, is the firmware's build.)
 //!
 //! The passcode is deliberately not the well-known test one: whoever knows
 //! it and is in Bluetooth range can take over the gate while it isn't
@@ -9,42 +9,15 @@
 use gate_core::storage::Record;
 use rs_matter::BasicCommData;
 use rs_matter::crypto::Rng;
-use rs_matter::dm::clusters::net_comm::NetworkType;
 use rs_matter::pairing::{Spake2pVerifierPassword, Spake2pVerifierPasswordRef};
 use serde::{Deserialize, Serialize};
 
 const MAX_PASSCODE: u32 = 99_999_998;
 
-/// The network to use while none is commissioned. Once one is, that decides.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub enum Network {
-    Wifi,
-    Thread,
-}
-
-impl Network {
-    pub fn other(self) -> Self {
-        match self {
-            Network::Wifi => Network::Thread,
-            Network::Thread => Network::Wifi,
-        }
-    }
-}
-
-impl From<Network> for NetworkType {
-    fn from(network: Network) -> Self {
-        match network {
-            Network::Wifi => NetworkType::Wifi,
-            Network::Thread => NetworkType::Thread,
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Setup {
     pub passcode: u32,
     pub discriminator: u16,
-    pub network: Network,
 }
 
 impl sequential_storage::map::PostcardValue<'_> for Setup {}
@@ -67,7 +40,6 @@ impl Setup {
         Setup {
             passcode,
             discriminator: (rand.next_u32() & 0xFFF) as u16,
-            network: Network::Wifi,
         }
     }
 

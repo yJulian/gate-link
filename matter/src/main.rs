@@ -1,10 +1,9 @@
 //! The Matter firmware: the local gate control of the `gate-board` crate,
-//! controlled over Matter (`matter-core`) - on Wi-Fi or on Thread.
+//! controlled over Matter (`matter-core`) - on Wi-Fi (`--features wifi`) or
+//! on Thread (`--features thread`), chosen when building.
 //!
-//! Which of the two is decided when the device is added to a Matter network
-//! ("commissioned", over Bluetooth). It can only ask for one at a time:
-//! Wi-Fi at first, and a press of the BOOT button changes that. From then on
-//! the network it was given decides. BOOT held for 5 s at boot forgets it.
+//! It's added to a Matter network ("commissioned") over Bluetooth. BOOT held
+//! for 5 s at boot forgets every network it was added to.
 
 #![no_std]
 #![no_main]
@@ -18,10 +17,14 @@
 
 extern crate alloc;
 
+#[cfg(not(any(feature = "wifi", feature = "thread")))]
+compile_error!("Choose the network: `--features wifi` or `--features thread`.");
+#[cfg(all(feature = "wifi", feature = "thread"))]
+compile_error!("Only one network: `--features wifi` or `--features thread`, not both.");
+
 #[cfg(feature = "emu-radio")]
 mod emu_radio;
 
-use alloc::boxed::Box;
 use core::convert::Infallible;
 use core::pin::pin;
 
@@ -30,16 +33,21 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Timer};
 use esp_hal::clock::CpuClock;
-use esp_hal::gpio::Input;
-use esp_hal::peripherals::{ADC1, BT, IEEE802154, RNG, WIFI};
+#[cfg(all(feature = "thread", not(feature = "emu-radio")))]
+use esp_hal::peripherals::IEEE802154;
+#[cfg(feature = "wifi")]
+use esp_hal::peripherals::WIFI;
+use esp_hal::peripherals::{ADC1, BT, RNG};
 use esp_hal::rng::{Trng, TrngSource};
 use esp_hal::timer::timg::TimerGroup;
 use gate_board::storage::{self, Partition, SharedFlash, StorageError};
 use gate_board::{BoardPins, Hooks, board, boot_button, gate, mk_static, outputs};
 use gate_core::Output;
 use log::{error, info, warn};
+use matter_core::node::{self, Clusters, Scenes};
 use matter_core::setup::Setup;
-use matter_core::{Gate, Outputs, node};
+use matter_core::{Gate, Outputs};
+#[cfg(feature = "wifi")]
 use rs_matter_embassy::enet::net::StaticPool;
 use rs_matter_embassy::matter::crypto::{Crypto, default_crypto};
 use rs_matter_embassy::matter::dm::clusters::net_comm::NetworkType;
@@ -47,21 +55,24 @@ use rs_matter_embassy::matter::dm::devices::test::{DAC_PRIVKEY, TEST_DEV_ATT};
 use rs_matter_embassy::matter::dm::endpoints::ROOT_ENDPOINT_ID;
 use rs_matter_embassy::matter::dm::{Async, EmptyHandler};
 use rs_matter_embassy::matter::error::Error;
-use rs_matter_embassy::matter::persist::KV_BUF_SIZE;
 use rs_matter_embassy::matter::utils::init::InitMaybeUninit;
 use rs_matter_embassy::persist::SeqMapKvBlobStore;
 use rs_matter_embassy::rand::ChaCha20Rng;
 use rs_matter_embassy::rand::rand_core::SeedableRng;
 use rs_matter_embassy::stack::MatterStack;
-use rs_matter_embassy::stack::any::AnyNetDriver;
-use rs_matter_embassy::stack::eth::NoEthernet;
 use rs_matter_embassy::stack::wireless::BTP_BUMP_SIZE;
-#[cfg(not(feature = "emu-radio"))]
+#[cfg(all(feature = "thread", not(feature = "emu-radio")))]
 use rs_matter_embassy::wireless::EmbassyThread;
+#[cfg(feature = "thread")]
+use rs_matter_embassy::wireless::EmbassyThreadNetwork as Network;
 #[cfg(feature = "emu-radio")]
 use rs_matter_embassy::wireless::OtThreadRunner;
-use rs_matter_embassy::wireless::esp::{EspThreadRadio, EspWifiRadio};
-use rs_matter_embassy::wireless::{EmbassyAnyNetwork, EmbassyWifi, select_net_type};
+#[cfg(feature = "thread")]
+use rs_matter_embassy::wireless::esp::EspThreadRadio;
+#[cfg(feature = "wifi")]
+use rs_matter_embassy::wireless::esp::EspWifiRadio;
+#[cfg(feature = "wifi")]
+use rs_matter_embassy::wireless::{EmbassyWifi, EmbassyWifiNetwork as Network};
 use tinyrlibc as _;
 
 esp_bootloader_esp_idf::esp_app_desc!();
@@ -70,7 +81,12 @@ esp_bootloader_esp_idf::esp_app_desc!();
 /// "Out of bump memory" if it's too little.
 const BUMP_SIZE: usize = 30_000 + BTP_BUMP_SIZE;
 
-type Stack = MatterStack<'static, BUMP_SIZE, EmbassyAnyNetwork>;
+type Stack = MatterStack<'static, BUMP_SIZE, Network>;
+
+#[cfg(feature = "wifi")]
+const NETWORK: NetworkType = NetworkType::Wifi;
+#[cfg(feature = "thread")]
+const NETWORK: NetworkType = NetworkType::Thread;
 
 /// Where Matter keeps its fabrics, networks and so on (`partitions.csv`).
 const MATTER_PARTITION: &str = "matter";
@@ -112,7 +128,7 @@ fn panic(panic_info: &core::panic::PanicInfo) -> ! {
     reason = "it's not unusual to allocate larger buffers etc. in main"
 )]
 #[esp_rtos::main]
-async fn main(spawner: Spawner) -> ! {
+async fn main(_spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
 
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
@@ -153,11 +169,13 @@ async fn main(spawner: Spawner) -> ! {
     }
 
     let radios = Radios {
+        #[cfg(feature = "wifi")]
         wifi: peripherals.WIFI,
+        #[cfg(all(feature = "thread", not(feature = "emu-radio")))]
         ieee802154: peripherals.IEEE802154,
         bt: peripherals.BT,
     };
-    match run_matter(spawner, flash, rng, radios, button).await {
+    match run_matter(flash, rng, radios).await {
         Ok(never) => match never {},
         Err(err) => error!("Matter failed: {err:?} - local control only"),
     }
@@ -172,8 +190,9 @@ async fn main(spawner: Spawner) -> ! {
 }
 
 struct Radios {
+    #[cfg(feature = "wifi")]
     wifi: WIFI<'static>,
-    #[cfg_attr(feature = "emu-radio", expect(dead_code))]
+    #[cfg(all(feature = "thread", not(feature = "emu-radio")))]
     ieee802154: IEEE802154<'static>,
     bt: BT<'static>,
 }
@@ -204,11 +223,9 @@ impl From<Error> for MatterError {
     reason = "one large future, held by main for good"
 )]
 async fn run_matter(
-    spawner: Spawner,
     flash: &'static SharedFlash,
     mut rng: ChaCha20Rng,
     radios: Radios,
-    button: Input<'static>,
 ) -> Result<Infallible, MatterError> {
     // Not in the match itself, which would hold the lock while saving.
     let saved = storage::load::<Setup>(&mut *flash.lock().await).await;
@@ -228,7 +245,7 @@ async fn run_matter(
     let mut store = SeqMapKvBlobStore::new(partition, range);
 
     // Initialized in place: it's too large for the stack.
-    let stack = {
+    let stack: &'static Stack = {
         static STACK: gate_board::static_cell::StaticCell<Stack> =
             gate_board::static_cell::StaticCell::new();
         STACK.uninit().init_with(Stack::init(
@@ -237,134 +254,92 @@ async fn run_matter(
             &TEST_DEV_ATT,
         ))
     };
-    let network = {
-        // This reads all of the store, so any record must fit. On the heap
-        // only for now, as Wi-Fi and Bluetooth need that later.
-        let mut buf = alloc::vec![0; KV_BUF_SIZE];
-        select_net_type(stack, &mut store, &mut buf, setup.network.into()).await?
-    };
-    let stack: &'static Stack = stack;
-    info!("Matter over {network:?}");
+    info!("Matter over {NETWORK:?}");
 
     let gate = Gate {
         controls: gate::controls(),
         outputs: &BoardOutputs,
         changed: &GATE_CHANGED,
     };
+    let scenes = mk_static!(Scenes, Scenes::new());
+    let clusters = mk_static!(
+        Clusters<'static>,
+        Clusters::new(gate, scenes, &mut weak_rand)
+    );
     let root = EmptyHandler.chain(
         |e, _| e == ROOT_ENDPOINT_ID,
-        Async(MatterStack::<0, EmbassyAnyNetwork>::root_handler(
+        Async(MatterStack::<0, Network>::root_handler(
             stack.matter(),
             &(),
             &mut weak_rand,
         )),
     );
-    let handler = node::handler(gate, &mut weak_rand, root);
+    let handler = clusters.handler(stack.matter(), &mut weak_rand, root);
+    let handler = (node::node(NETWORK), handler);
 
     stack.startup(&crypto, &mut store).await?;
     if !stack.matter().has_fabrics() {
-        info!(
-            "Add the gate with the code above, to a network of the kind {:?}. \
-             Press BOOT to change to {:?}.",
-            setup.network,
-            setup.network.other()
-        );
+        info!("Add the gate to a {NETWORK:?} network with the code above.");
     }
-    spawner.spawn(network_button(button, stack, flash, setup).unwrap());
 
     let kv = stack.matter().kv(store);
-    let driver: AnyNetDriver<NoEthernet, _, _> = match network {
-        NetworkType::Thread => {
-            let ot = stack
-                .context()
-                .net_context()
-                .ot()
-                .ok_or(MatterError::Stopped)?;
-            let (rand, ble) = (crypto.rand()?, stack.context().ble_context());
-            let eui64 = EspThreadRadio::ieee_eui64();
-            #[cfg(not(feature = "emu-radio"))]
-            let thread = EmbassyThread::wrap(
-                EspThreadRadio::new(radios.ieee802154, radios.bt),
-                rand,
-                eui64,
-                &kv,
-                ot,
-                ble,
-                true,
-            );
-            #[cfg(feature = "emu-radio")]
-            let thread = emu_radio::EmuThread {
-                runner: OtThreadRunner::new(rand, eui64, &kv, ot, ble, true),
-                bt: radios.bt,
-            };
-            AnyNetDriver::Thread(thread)
-        }
-        _ => AnyNetDriver::Wifi(EmbassyWifi::wrap(
+
+    #[cfg(feature = "wifi")]
+    pin!(stack.run_wifi(
+        EmbassyWifi::new(
             EspWifiRadio::new(radios.wifi, radios.bt),
             mk_static!(StaticPool, StaticPool::new()),
             weak_rand,
             true,
-            stack
-                .context()
-                .net_context()
-                .enet()
-                .ok_or(MatterError::Stopped)?,
-            stack.context().ble_context(),
-        )),
-    };
-    let handler = (node::node(network), handler);
-    // Bluetooth stops before the network starts: the emulator can't do both
-    // at once.
-    #[cfg(feature = "emu-radio")]
-    pin!(stack.run_no_coex(driver, &crypto, handler, &kv, ())).await?;
-    #[cfg(not(feature = "emu-radio"))]
-    pin!(stack.run(driver, &crypto, handler, &kv, ())).await?;
-    Err(MatterError::Stopped)
-}
+            stack,
+        ),
+        &crypto,
+        handler,
+        &kv,
+        (),
+    ))
+    .await?;
 
-/// A press of BOOT changes which kind of network to ask for - as long as the
-/// device isn't in one.
-#[embassy_executor::task]
-#[allow(
-    clippy::large_stack_frames,
-    reason = "only to save the choice, right before the reboot"
-)]
-async fn network_button(
-    mut button: Input<'static>,
-    stack: &'static Stack,
-    flash: &'static SharedFlash,
-    mut setup: Setup,
-) {
-    // Still held from the reset at boot?
-    button.wait_for_high().await;
-    loop {
-        button.wait_for_low().await;
-        Timer::after(Duration::from_millis(50)).await;
-        if button.is_high() {
-            continue;
-        }
-        // Not before it's released: BOOT held during a reset starts the ROM
-        // download mode instead of the firmware.
-        button.wait_for_high().await;
-        if stack.matter().has_fabrics() {
-            info!("BOOT ignored: the gate is in a Matter network");
-            continue;
-        }
-        setup.network = setup.network.other();
-        match Box::pin(storage::save(&mut *flash.lock().await, &setup)).await {
-            Ok(()) => info!("Changing to {:?}", setup.network),
-            Err(err) => {
-                error!("Failed to save the network kind: {err:?}");
-                continue;
-            }
-        }
-        // A movement would be cut off by the reboot.
-        while gate::controls().warning_light_active() {
-            Timer::after(Duration::from_millis(100)).await;
-        }
-        Timer::after(Duration::from_millis(100)).await;
-        esp_hal::system::software_reset();
-    }
+    #[cfg(all(feature = "thread", not(feature = "emu-radio")))]
+    pin!(stack.run_thread(
+        EmbassyThread::new(
+            EspThreadRadio::new(radios.ieee802154, radios.bt),
+            crypto.rand()?,
+            EspThreadRadio::ieee_eui64(),
+            &kv,
+            stack,
+            true,
+        ),
+        &crypto,
+        handler,
+        &kv,
+        (),
+    ))
+    .await?;
+
+    // Bluetooth stops before Thread starts: the emulator can't do both at
+    // once.
+    #[cfg(feature = "emu-radio")]
+    pin!(stack.run_thread_no_coex(
+        emu_radio::EmuThread {
+            runner: OtThreadRunner::new(
+                crypto.rand()?,
+                EspThreadRadio::ieee_eui64(),
+                &kv,
+                stack.context().net_context(),
+                stack.context().ble_context(),
+                true,
+            ),
+            bt: radios.bt,
+        },
+        &crypto,
+        handler,
+        &kv,
+        (),
+    ))
+    .await?;
+
+    Err(MatterError::Stopped)
 }
 
 /// Erases everything Matter saved: as if it had never been in a network. The

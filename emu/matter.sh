@@ -6,7 +6,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-(cd matter && cargo build --release)
+(cd matter && cargo build --release --features wifi)
 mkdir -p target/emu
 espflash save-image --chip esp32c6 --merge --partition-table partitions.csv \
     matter/target/riscv32imac-unknown-none-elf/release/matter_gate target/emu/matter.bin

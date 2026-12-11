@@ -7,9 +7,10 @@ description  = "What the gate means over Matter (closure, switches, motor curren
 
 [dependencies]
 embassy-sync       = "0.8.0"
+embassy-time       = "0.5.0"
 gate-core          = { path = "../../gate-core" }
 log                = "0.4.27"
-rs-matter          = { version = "0.5.1", default-features = false }
+rs-matter          = { version = "0.5.1", default-features = false, features = ["groups"] }
 sequential-storage = { version = "7.2.0", features = ["postcard"] }
 serde              = { version = "1", default-features = false, features = ["derive"] }
 
@@ -18,5 +19,5 @@ critical-section   = { version = "1.2.0", features = ["std"] }
 embassy-futures    = "0.1.2"
 embassy-time       = { version = "0.5.0", features = ["generic-queue-8", "mock-driver"] }
 embedded-hal       = "1.0.0"
-rs-matter          = { version = "0.5.1", default-features = false, features = ["std", "rustcrypto"] }
+rs-matter          = { version = "0.5.1", default-features = false, features = ["groups", "std", "rustcrypto"] }
 sequential-storage = { version = "7.2.0", features = ["postcard", "_test"] }

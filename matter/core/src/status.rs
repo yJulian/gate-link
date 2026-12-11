@@ -2,7 +2,7 @@
 //! [`gate_core::Controls`]), and what changed between two of them: which
 //! attributes to report and which events to emit.
 
-use gate_core::{CoverState, Leaf};
+use gate_core::CoverState;
 use rs_matter::dm::clusters::decl::closure_control::{
     AttributeId as Closure, ClosureErrorEnum, CurrentPositionEnum, MainStateEnum,
     TargetPositionEnum,
@@ -12,8 +12,9 @@ use rs_matter::dm::clusters::decl::on_off::AttributeId as OnOff;
 use rs_matter::dm::{AttrId, ClusterId, EndptId};
 
 use crate::Gate;
+use crate::current::total_ma;
 use crate::node::{
-    CLOSURE_CLUSTER, CLOSURE_ENDPOINT, CURRENT_CLUSTER, CURRENT_ENDPOINTS, ON_OFF_CLUSTER,
+    CLOSURE_CLUSTER, CLOSURE_ENDPOINT, CURRENT_CLUSTER, CURRENT_ENDPOINT, ON_OFF_CLUSTER,
 };
 use crate::switch::Switch;
 
@@ -29,8 +30,8 @@ pub struct Status {
     pub error: Option<ClosureErrorEnum>,
     /// In [`Switch::ALL`] order.
     pub switches: [bool; Switch::ALL.len()],
-    /// Per leaf, in mA.
-    pub currents: [u16; 2],
+    /// Both motors together, in mA (the power is derived from it).
+    pub current: u32,
 }
 
 impl Status {
@@ -63,7 +64,7 @@ impl Status {
                 None
             },
             switches: Switch::ALL.map(|switch| switch.is_on(gate)),
-            currents: [Leaf::A, Leaf::B].map(|leaf| controls.current_ma(leaf)),
+            current: total_ma(controls),
         }
     }
 
@@ -92,18 +93,11 @@ impl Status {
             .enumerate()
             .filter(move |(i, _)| switches[*i] != old_switches[*i])
             .map(|(_, switch)| (switch.endpoint(), ON_OFF_CLUSTER.id, OnOff::OnOff as AttrId));
-        let (currents, old_currents) = (self.currents, old.currents);
-        let currents = CURRENT_ENDPOINTS
+        let current_changed = self.current != old.current;
+        let currents = [Electrical::ActiveCurrent, Electrical::ActivePower]
             .into_iter()
-            .enumerate()
-            .filter(move |(i, _)| currents[*i] != old_currents[*i])
-            .map(|(_, endpoint)| {
-                (
-                    endpoint,
-                    CURRENT_CLUSTER.id,
-                    Electrical::ActiveCurrent as AttrId,
-                )
-            });
+            .filter(move |_| current_changed)
+            .map(|attribute| (CURRENT_ENDPOINT, CURRENT_CLUSTER.id, attribute as AttrId));
         closure
             .into_iter()
             .flatten()

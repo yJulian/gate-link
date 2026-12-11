@@ -14,6 +14,9 @@ import { Bytes, Environment, Logger, Seconds } from "@matter/general";
 import { ControllerBehavior, ServerNode } from "@matter/node";
 import { OnOffClient } from "@matter/node/behaviors/on-off";
 import { ClosureControlClient } from "@matter/node/behaviors/closure-control";
+import { GroupsClient } from "@matter/node/behaviors/groups";
+import { IdentifyClient } from "@matter/node/behaviors/identify";
+import { ScenesManagementClient } from "@matter/node/behaviors/scenes-management";
 import { Ble, BleChannel, BleScanner, BtpCodec, BtpSessionHandler, MatterBle } from "@matter/protocol";
 
 Logger.destinations.default.write = text => process.stderr.write(text + "\n");
@@ -168,7 +171,13 @@ const COMMANDS = {
     },
 
     async invoke({ endpoint, cluster, command, fields }) {
-        const client = { onOff: OnOffClient, closureControl: ClosureControlClient }[cluster];
+        const client = {
+            onOff: OnOffClient,
+            closureControl: ClosureControlClient,
+            identify: IdentifyClient,
+            groups: GroupsClient,
+            scenesManagement: ScenesManagementClient,
+        }[cluster];
         return device.endpoints.for(endpoint).commandsOf(client)[command](fields);
     },
 

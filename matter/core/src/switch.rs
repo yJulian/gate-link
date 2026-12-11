@@ -4,13 +4,25 @@
 //! None of them is persisted here: the outputs are off after every boot, the
 //! bypass is one-shot, and the wind lock is the gate's to remember. (That's
 //! why this isn't rs-matter's own `OnOffHandler`, which restores its state.)
+//!
+//! Scenes: only the outputs are part of one ([`Switch::scenable`]). Every
+//! switch has the Scenes Management cluster (the device type wants it), but a
+//! scene doesn't arm the barrier bypass or touch the wind lock.
 
 use gate_core::{Controls, Output};
+use rs_matter::dm::clusters::decl::on_off::{AttributeId, FULL_CLUSTER};
 use rs_matter::dm::clusters::decl::on_off::{
     ClusterHandler, HandlerAdaptor, OffWithEffectRequest, OnWithTimedOffRequest,
 };
-use rs_matter::dm::{Cluster, Dataver, EndptId, InvokeContext, ReadContext};
+use rs_matter::dm::clusters::scenes::{
+    AttributeValuePairPush as _, AttributeValuePairStruct, AttributeValuePairStructArrayBuilder,
+    SceneClusterHandler, SceneInvalidator,
+};
+use rs_matter::dm::{
+    AttrId, Cluster, ClusterId, Dataver, EndptId, HandlerContext, InvokeContext, ReadContext,
+};
 use rs_matter::error::{Error, ErrorCode};
+use rs_matter::tlv::{TLVArray, TLVBuilderParent};
 
 use crate::Gate;
 use crate::node::ON_OFF_CLUSTER;
@@ -45,6 +57,11 @@ impl Switch {
         }
     }
 
+    /// Whether a scene sets it: only a spare output.
+    pub const fn scenable(self) -> bool {
+        matches!(self, Switch::Output(_))
+    }
+
     pub fn is_on(self, gate: &Gate<'_>) -> bool {
         match self {
             Switch::Output(output) => gate.outputs.states()[output.index()],
@@ -71,14 +88,23 @@ pub struct SwitchHandler<'a> {
     dataver: Dataver,
     switch: Switch,
     gate: Gate<'a>,
+    /// Told when a command changes the switch: the scene it was in may not
+    /// be what it is any more.
+    scenes: &'a dyn SceneInvalidator,
 }
 
 impl<'a> SwitchHandler<'a> {
-    pub const fn new(dataver: Dataver, switch: Switch, gate: Gate<'a>) -> Self {
+    pub const fn new(
+        dataver: Dataver,
+        switch: Switch,
+        gate: Gate<'a>,
+        scenes: &'a dyn SceneInvalidator,
+    ) -> Self {
         SwitchHandler {
             dataver,
             switch,
             gate,
+            scenes,
         }
     }
 
@@ -86,8 +112,58 @@ impl<'a> SwitchHandler<'a> {
         HandlerAdaptor(self)
     }
 
+    pub const fn switch(&self) -> Switch {
+        self.switch
+    }
+
+    /// For a command (not a scene).
     fn set(&self, on: bool) -> Result<(), Error> {
-        Ok(self.switch.set(&self.gate, on)?)
+        self.switch.set(&self.gate, on)?;
+        if self.switch.scenable() {
+            self.scenes
+                .scenable_attribute_changed(self.switch.endpoint());
+        }
+        Ok(())
+    }
+}
+
+/// Registered with the Scenes Management clusters for the outputs only (see
+/// the module docs).
+impl SceneClusterHandler for SwitchHandler<'_> {
+    const CLUSTER_ID: ClusterId = FULL_CLUSTER.id;
+
+    fn endpoint_id(&self) -> EndptId {
+        self.switch.endpoint()
+    }
+
+    fn is_scenable_attribute(attribute_id: AttrId) -> bool {
+        attribute_id == AttributeId::OnOff as AttrId
+    }
+
+    fn capture<P: TLVBuilderParent>(
+        &self,
+        avp_array: AttributeValuePairStructArrayBuilder<P>,
+    ) -> Result<AttributeValuePairStructArrayBuilder<P>, Error> {
+        let on = self.switch.is_on(&self.gate);
+        avp_array.push_u8(AttributeId::OnOff as AttrId, on.into())
+    }
+
+    async fn apply<C: HandlerContext>(
+        &self,
+        _ctx: &C,
+        avp_list: &TLVArray<'_, AttributeValuePairStruct<'_>>,
+        _transition_time_ms: u32,
+    ) -> Result<(), Error> {
+        for avp in avp_list.iter() {
+            let avp = avp?;
+            if avp.attribute_id()? == AttributeId::OnOff as AttrId
+                && let Some(value) = avp.value_unsigned_8()?
+            {
+                // Reported like any other change, by `ClosureHandler::run`.
+                self.switch.set(&self.gate, value != 0)?;
+            }
+        }
+        Ok(())
     }
 }
 

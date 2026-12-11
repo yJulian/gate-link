@@ -19,8 +19,8 @@ Needs `esp-emu`, `espflash`, Python 3.10+ with no packages, and for
 ## The Matter firmware
 
 ```sh
-emu/matter.sh          # test_matter: commissioned over Bluetooth, controlled over Wi-Fi (~7 min)
-emu/matter_thread.sh   # test_matter_thread: the same over a simulated Thread network
+emu/matter.sh          # test_matter: the `wifi` build, commissioned over Bluetooth, controlled over Wi-Fi (~10 min)
+emu/matter_thread.sh   # test_matter_thread: the `thread` build over a simulated Thread network
 ```
 
 `matter.sh` builds `matter/` and installs, below `target/emu` and
@@ -34,10 +34,11 @@ the PASE session with the pairing code from the log, checks the (test)
 attestation, hands over the Wi-Fi credentials or the Thread dataset, finds
 the device on the network by mDNS and talks CASE to it from then on. The
 tests check the node's endpoints, open/close/stop and the reported state,
-light barrier errors, the switches, the wind lock, motor currents, a power
-cut (back in the network on its own) and the factory reset, the BOOT
-button's network choice, and that inputs are read at once while the
-device is being added.
+light barrier errors, the switches, the wind lock, motor current and
+power, Identify (the warning light blinks), scenes (outputs yes, bypass no,
+kept across a reboot), groups, a power cut (back in the network on its own)
+and the factory reset, and that inputs are read at once while the device
+is being added.
 
 `matter_thread.sh` also needs `cmake` and a C++ compiler, once: it builds
 OpenThread's own CLI node for the host (`thread_net.py`), which is leader,
@@ -47,7 +48,7 @@ announces the device's SRP registration by mDNS, as a real border router
 advertises it. The emulator has no 802.15.4 registers, only a
 [replacement for ESP-IDF's C driver](https://github.com/espressif/esp-emulator/blob/main/docs/guides/THREAD.md),
 so this is a build of its own with `matter/src/emu_radio.rs` as the radio
-(`--features emu-radio`; useless on a chip), which also commissions without
+(`--features emu-radio`, which implies `thread`; useless on a chip), which also commissions without
 concurrent Bluetooth: the emulator hangs when it has to deliver Bluetooth
 and 802.15.4 at the same time. Once the device's receiver is on for good,
 the emulator runs it at a few per cent of real time, so that test is short.

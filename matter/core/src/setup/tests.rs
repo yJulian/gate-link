@@ -50,7 +50,6 @@ fn the_setup_is_a_flash_record_of_its_own() {
     let setup = Setup {
         passcode: 34_970_112,
         discriminator: 0xABC,
-        network: Network::Wifi.other(),
     };
     let state = GateState {
         leaf_a_position: 255,
@@ -73,7 +72,6 @@ fn commissioning_data_carries_the_passcode() {
     let setup = Setup {
         passcode: 34_970_112,
         discriminator: 0xABC,
-        network: Network::Wifi,
     };
     let data = setup.comm_data();
     assert_eq!(data.password.access(), &34_970_112_u32.to_le_bytes());

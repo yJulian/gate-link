@@ -26,9 +26,10 @@ WIFI = {"ssid": "myssid", "password": "mypassword"}
 CLOSURE = 1
 OUTPUTS = {2: SSR2, 3: SSR3, 4: SSR4}
 BYPASS, WIND_LOCK = 5, 6
-CURRENTS = (7, 8)
+MOTORS = 7
+MAINS_VOLTAGE_V = 230
 # Device types (Matter device library).
-DEVICE_TYPES = {CLOSURE: 0x0230, 2: 0x010A, 3: 0x010A, 4: 0x010A, 5: 0x010A, 6: 0x010A, 7: 0x0510, 8: 0x0510}
+DEVICE_TYPES = {CLOSURE: 0x0230, 2: 0x010A, 3: 0x010A, 4: 0x010A, 5: 0x010A, 6: 0x010A, MOTORS: 0x0510}
 
 # ClosureControl: MainStateEnum, CurrentPositionEnum, TargetPositionEnum, ClosureErrorEnum
 STOPPED, MOVING, PROTECTED = 0, 1, 5
@@ -123,8 +124,11 @@ class TestMatter(MatterTestCase):
         self.assertIsNotNone(emu.on_at(A_OPEN, t0))
         self.wait_state(5, mainState=MOVING)
         self.assertEqual(self.state(CLOSURE)["overallTargetState"]["position"], TO_OPEN)
-        self.wait(lambda: abs(self.state(CURRENTS[0], "electricalPowerMeasurement")["activeCurrent"] - 1000) < 100,
-                  10, "no motor current")
+        # Both motors as one, and the power at the mains voltage.
+        self.wait(lambda: abs(self.state(MOTORS, "electricalPowerMeasurement")["activeCurrent"] - 2000) < 200,
+                  15, "no motor current")
+        motors = self.state(MOTORS, "electricalPowerMeasurement")
+        self.assertEqual(motors["activePower"], motors["activeCurrent"] * MAINS_VOLTAGE_V)
         self.wait_stopped_at(FULLY_OPENED)
         self.assertEqual([leaf.position for leaf in self.world.leaves], [1.0, 1.0])
 
@@ -239,16 +243,76 @@ class TestMatter(MatterTestCase):
         self.wait(lambda: self.matter.advertising, 10, "no Bluetooth advertising")
         self.assertEqual(pairing_code(emu, n_log), code)
 
-    def test_boot_button_changes_between_wifi_and_thread(self):
+    def test_identify_blinks_the_warning_light(self):
         self.boot()
+        self.commission()
         emu = self.emu
-        self.wait(lambda: self.matter.advertising, 10, "no Bluetooth advertising")
-        self.assertTrue(any("Matter over Wifi" in line for line in emu.log()))
-        for network in "Thread", "Wifi":
-            n_log = len(emu.log())
-            emu.press(BOOT_BUTTON, 200)
-            self.wait(lambda: any(f"Matter over {network}" in line for line in emu.log()[n_log:]), 5, "no change")
-            emu.run(1500)
+        t0 = emu.now_ms
+        self.ask("invoke", endpoint=CLOSURE, cluster="identify", command="identify", fields={"identifyTime": 3})
+        self.wait(lambda: emu.on_at(LAMP, t0), 2, "the light doesn't blink")
+        self.assertEqual(emu.relays_on(), [])
+        # And stops after those 3 s.
+        run_until(emu, lambda: False, 4)
+        t1 = emu.now_ms
+        run_until(emu, lambda: False, 2)
+        self.assertIsNone(emu.on_at(LAMP, t1))
+        self.assertFalse(emu.levels[LAMP])
+
+        # Every switch has its own, which blinks the same light.
+        t0 = emu.now_ms
+        self.ask("invoke", endpoint=WIND_LOCK, cluster="identify", command="identify", fields={"identifyTime": 60})
+        self.wait(lambda: emu.on_at(LAMP, t0), 2, "the light doesn't blink")
+        self.ask("invoke", endpoint=WIND_LOCK, cluster="identify", command="identify", fields={"identifyTime": 0})
+        run_until(emu, lambda: False, 1)
+        t1 = emu.now_ms
+        run_until(emu, lambda: False, 2)
+        self.assertIsNone(emu.on_at(LAMP, t1))
+
+    def test_a_scene_sets_the_outputs_but_not_the_bypass(self):
+        self.boot()
+        self.commission()
+        emu = self.emu
+        scene = {"groupId": 0, "sceneId": 1}
+        # Output 2 on, the bypass armed: stored as scene 1 on both endpoints.
+        self.switch(2, True)
+        self.switch(BYPASS, True)
+        for endpoint in 2, BYPASS:
+            answer = self.ask("invoke", endpoint=endpoint, cluster="scenesManagement", command="storeScene", fields=scene)
+            self.assertEqual(answer["status"], 0)
+        self.switch(2, False)
+        self.switch(BYPASS, False)
+        emu.run(50)
+        self.assertFalse(emu.levels[SSR2])
+
+        for endpoint in 2, BYPASS:
+            self.ask("invoke", endpoint=endpoint, cluster="scenesManagement", command="recallScene", fields=scene)
+        emu.run(50)
+        self.assertTrue(emu.levels[SSR2])
+        self.wait_state(5, 2, "onOff", onOff=True)
+        # A scene never arms a safety bypass.
+        self.assertFalse(self.state(BYPASS, "onOff")["onOff"])
+
+        # Still there after a reboot.
+        self.switch(2, False)
+        n_log = len(emu.log())
+        emu.reset()
+        self.wait(lambda: any("Netif up" in line for line in emu.log()[n_log:]), 30, "not back in the Wi-Fi")
+        for attempt in range(3):
+            try:
+                self.ask("invoke", 90, endpoint=2, cluster="scenesManagement", command="recallScene", fields=scene)
+                break
+            except ControllerError:
+                self.assertLess(attempt, 2, self.matter.log())
+        emu.run(50)
+        self.assertTrue(emu.levels[SSR2])
+
+    def test_groups_are_offered(self):
+        self.boot()
+        self.commission()
+        for endpoint in CLOSURE, 2, WIND_LOCK:
+            answer = self.ask("invoke", endpoint=endpoint, cluster="groups", command="getGroupMembership",
+                              fields={"groupList": []})
+            self.assertEqual(answer["groupList"], [])
 
 
 if __name__ == "__main__":

@@ -1,7 +1,9 @@
+use core::cell::Cell;
 use core::fmt::{self, Display, Formatter};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 
 use embassy_futures::select::{Either3, Either4, select3, select4};
+use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
@@ -119,6 +121,9 @@ pub struct Controls {
     /// Wakes the warning light whenever [`Controls::warning_light_active`]
     /// may have turned true.
     light_changed: Signal<CriticalSectionRawMutex, ()>,
+    /// Until when the warning light blinks to show which device this is
+    /// (Matter's Identify), if it does.
+    identify_until: Mutex<CriticalSectionRawMutex, Cell<Option<Instant>>>,
     /// Latest motor current per leaf (mA RMS), and a sequence number that
     /// counts up with every sample, so the gate looks at each one once.
     current_ma: [AtomicU16; 2],
@@ -153,6 +158,7 @@ impl Controls {
             barrier2_active: AtomicBool::new(false),
             barrier_bypass: AtomicBool::new(false),
             light_changed: Signal::new(),
+            identify_until: Mutex::new(Cell::new(None)),
             current_ma: [AtomicU16::new(0), AtomicU16::new(0)],
             current_seq: [AtomicU32::new(0), AtomicU32::new(0)],
             energized: [AtomicBool::new(false), AtomicBool::new(false)],
@@ -302,9 +308,29 @@ impl Controls {
     }
 
     /// The warning light blinks while the gate moves (including initial
-    /// delays) and for as long as the light barrier bypass is armed.
+    /// delays), for as long as the light barrier bypass is armed, and while
+    /// the device identifies itself.
     pub fn warning_light_active(&self) -> bool {
-        self.current_direction.load(Ordering::Relaxed) != DIR_IDLE || self.barrier_bypass()
+        self.current_direction.load(Ordering::Relaxed) != DIR_IDLE
+            || self.barrier_bypass()
+            || self.identifying()
+    }
+
+    /// Blinks the warning light for `duration` to show which device this is,
+    /// whether or not the gate moves; [`Duration::MIN`] stops that again. A
+    /// new call replaces the previous one. Moves nothing.
+    pub fn identify(&self, duration: Duration) {
+        let until = (duration > Duration::MIN).then(|| Instant::now() + duration);
+        self.identify_until.lock(|cell| cell.set(until));
+        self.light_changed.signal(());
+    }
+
+    /// Whether the warning light shows which device this is
+    /// ([`Controls::identify`]).
+    pub fn identifying(&self) -> bool {
+        self.identify_until
+            .lock(|cell| cell.get())
+            .is_some_and(|until| Instant::now() < until)
     }
 
     pub(crate) async fn warning_light_changed(&self) {

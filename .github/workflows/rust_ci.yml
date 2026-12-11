@@ -32,13 +32,28 @@ jobs:
         # The root workspace (the MQTT firmware), and matter/ (the Matter
         # firmware, a workspace of its own).
         dir: [".", "matter"]
+        # matter/ is built per network (`--all-features` would be both).
         exclude:
+          - dir: matter
+            action: { command: build, args: --release }
+          - dir: matter
+            action: { command: clippy, args: --all-features --workspace -- -D warnings }
           - dir: matter
             action: { command: test-core, args: "" }
         include:
           - dir: matter
+            action: { command: build, args: --release --features wifi }
+          - dir: matter
+            action: { command: build, args: --release --features thread }
+          - dir: matter
+            action: { command: clippy, args: --workspace --features wifi -- -D warnings }
+          - dir: matter
+            action: { command: clippy, args: --workspace --features thread -- -D warnings }
+          - dir: matter
+            action: { command: clippy, args: --workspace --features emu-radio -- -D warnings }
+          - dir: matter
             action: { command: test-matter, args: "" }
-    name: Rust Checks (${{ matrix.dir }}, ${{ matrix.action.command }})
+    name: Rust Checks (${{ matrix.dir }}, ${{ matrix.action.command }} ${{ matrix.action.args }})
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6

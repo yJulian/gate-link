@@ -11,9 +11,12 @@ description  = "The gate-link firmware that speaks Matter, over Wi-Fi or Thread"
 members = ["core"]
 
 [features]
+# The network, chosen when building: exactly one of them.
+wifi = ["esp-radio/wifi", "esp-radio/coex", "rs-matter-embassy/embassy-net"]
+thread = ["esp-radio/ieee802154", "rs-matter-embassy/esp-thread", "dep:openthread-driver-esp"]
 # For the emulator, never for a chip: OpenThread over the emulator's 802.15.4
-# driver instead of the radio (see src/emu_radio.rs and emu/matter-thread.sh).
-emu-radio = ["dep:esp-radio-rtos-driver", "dep:openthread"]
+# driver instead of the radio (see src/emu_radio.rs and emu/matter_thread.sh).
+emu-radio = ["thread", "dep:esp-radio-rtos-driver", "dep:openthread"]
 
 [dependencies]
 gate-board  = { path = "../gate-board" }
@@ -30,25 +33,13 @@ esp-println      = { version = "0.18.0", features = ["esp32c6", "log-04"] }
 esp-rtos         = { version = "0.4.0", features = ["embassy", "esp-alloc", "esp-radio", "esp32c6", "log-04"] }
 log              = "0.4.27"
 
-# Wi-Fi, BLE (for commissioning) and Thread in one image. esp-radio only
-# allows that combination behind `__docs_build`: it is not a supported
-# configuration, hence the exact version.
-esp-radio = { version = "=1.0.0-beta.1", features = [
-  "__docs_build",
-  "ble",
-  "coex",
-  "esp32c6",
-  "ieee802154",
-  "log-04",
-  "unstable",
-  "wifi",
-] }
+# BLE for commissioning; the network radio comes with its feature above.
+esp-radio = { version = "1.0.0-beta.1", features = ["ble", "esp32c6", "log-04", "unstable"] }
 
 # Matter. The last revision on the released rs-matter and openthread crates.
 rs-matter-embassy = { git = "https://github.com/sysgrok/rs-matter-embassy", rev = "37466c15bf7e1c74bcf56702498ca040df6d871b", default-features = false, features = [
-  "embassy-net",
   "esp",
-  "esp-thread",
+  "groups",
   "log",
   "rustcrypto",
   "trouble",
@@ -56,7 +47,7 @@ rs-matter-embassy = { git = "https://github.com/sysgrok/rs-matter-embassy", rev 
 # Only for `emu-radio`.
 esp-radio-rtos-driver = { version = "0.4", optional = true }
 openthread            = { version = "0.5", default-features = false, optional = true }
-openthread-driver-esp = { version = "0.1", features = ["esp32c6"] }
+openthread-driver-esp = { version = "0.1", features = ["esp32c6"], optional = true }
 # C library functions OpenThread is linked against.
 tinyrlibc       = { version = "0.5", default-features = false, features = ["memchr", "strtoul", "utoa"] }
 portable-atomic = { version = "1", features = ["critical-section"] }

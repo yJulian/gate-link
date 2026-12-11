@@ -146,15 +146,22 @@ emu/play.sh                        # ... interactively, with a web page to work 
 cargo run                          # builds, flashes and opens a serial monitor via espflash
 ```
 
-The Matter firmware is a cargo workspace of its own:
+So there are three firmwares to choose from, when building:
+
+| | build | flash + serial monitor |
+|---|---|---|
+| MQTT over Wi-Fi | `cargo build --release` | `cargo run --release` |
+| Matter over Wi-Fi | `cd matter && cargo build --release --features wifi` | `cd matter && cargo run --release --features wifi` |
+| Matter over Thread | `cd matter && cargo build --release --features thread` | `cd matter && cargo run --release --features thread` |
+
+The Matter firmware is a cargo workspace of its own (`matter/`), and the
+network is a feature of it: exactly one of `wifi` and `thread`.
 
 ```sh
 cd matter
-cargo build --release
 cargo test-matter                  # host unit tests of matter-core
-cargo run --release                # build, flash, serial monitor
-emu/matter.sh                      # (from the top) in esp-emu, added by a real Matter controller
-emu/matter_thread.sh               # ... on a simulated Thread network
+emu/matter.sh                      # (from the top) Matter over Wi-Fi in esp-emu, added by a real Matter controller
+emu/matter_thread.sh               # ... over Thread, on a simulated Thread network
 ```
 
 Both use the same partition table (`partitions.csv`). Flashing one over the
@@ -201,18 +208,16 @@ type yet still shows the switches and sensors, but not the gate.
 
 ### Adding it
 
-1. Flash it and open the serial log (`cargo run --release` in `matter/`).
-   On every boot while it's in no Matter network, it prints its **pairing
+1. Flash the build for your network and open the serial log (`cargo run
+   --release --features wifi` or `--features thread`, in `matter/`). On
+   every boot while it's in no Matter network, it prints its **pairing
    code** and QR code (`PairingCode: [....-...-....]`). The code is made up
    on the very first boot and kept: note it, it's the device's label.
-2. Choose the network: it asks for **Wi-Fi** first. One short press on
-   **BOOT** (SW2) switches to **Thread** (and another back); it reboots and
-   says on the log which one it's asking for.
-3. In Home Assistant: Settings → Devices & services → Add → Matter, and
+2. In Home Assistant: Settings → Devices & services → Add → Matter, and
    the pairing code. The phone app does Bluetooth and hands over the Wi-Fi
    credentials or the Thread network (Thread needs a border router, e.g.
    Home Assistant's OpenThread Border Router or a Matter hub).
-4. Home Assistant shows an "Uncertified device" warning: it uses the
+3. Home Assistant shows an "Uncertified device" warning: it uses the
    test attestation certificates every self-built Matter device uses.
    Confirm it.
 
@@ -228,7 +233,17 @@ stay.
 | 2–4: "Output 2/3/4" (OnOff)         | Switch                   | spare triac outputs SSR2–SSR4; off after a reboot |
 | 5: "Light Barrier Bypass" (OnOff)   | Switch                   | ignore the light barriers for the next movement |
 | 6: "Wind Lock" (OnOff)              | Switch                   | on while locked; off releases it; can't be switched on |
-| 7/8: "Motor Leaf A/B" (Electrical Power Measurement) | Current sensor (A) | while a motor runs, 0 when both stop |
+| 7: "Motors" (Electrical Power Measurement) | Current (A), power (W) | both motors together, while they run; 0 when both stop |
+
+The closure and the switches can **identify** themselves: the warning light
+blinks for as long as the controller asks (the gate doesn't move). They can
+be put in **groups**, and the switches in **scenes**: a scene sets the spare
+outputs, but never arms the light barrier bypass or touches the wind lock.
+The scene table is kept across reboots.
+
+The board measures the motors' current, not the mains voltage: the power is
+the current times 230 V. That's really the apparent power, so it reads
+somewhat high (the motors' power factor is below 1).
 
 A light barrier or an obstacle that stops the gate is reported as the
 closure's error (blocked by sensor / physically blocked) until the next
@@ -237,11 +252,9 @@ movement; while the wind lock holds the gate open, it refuses open/close.
 ### Limits
 
 - The Closure device type is new (Matter 1.5); Home Assistant shows it as a
-  cover. The endpoints are not certification-complete (no Identify, Groups
-  or Scenes), and the electrical measurement's power reads "unknown".
-- Wi-Fi, Thread and Bluetooth in one image is a combination esp-radio
-  doesn't officially support (`__docs_build` feature, exact version pin),
-  and `rs-matter-embassy` is used at a fixed git revision.
+  cover.
+- The power is computed, not measured (see above).
+- `rs-matter-embassy` is used at a fixed git revision.
 - Tested in esp-emu with matter.js as the controller, over Wi-Fi and over a
   simulated Thread network with OpenThread's own node as border router —
   not yet on the board, with Home Assistant or a real border router.
