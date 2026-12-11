@@ -1,7 +1,7 @@
 # Firmware tests in esp-emu
 
 Runs the **real firmware image** in [esp-emu](https://github.com/espressif/esp-emulator)
-(>= 1.3.0), as an ESP32-C3 on the gate-link board: Python plays the
+(>= 1.3.0), as an ESP32-C6 on the gate-link board: Python plays the
 board's two I2C I/O expanders, so the tests press buttons and break light
 barriers on the input expander and assert the exact relay sequence the
 firmware writes to the output expander, with emulated-time timestamps. They also go through provisioning and talk MQTT to a real

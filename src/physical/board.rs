@@ -1,12 +1,13 @@
 //! The gate-link board (`pcb/`, gate-link v1.0): what is wired where.
 //!
-//! ESP32-C3-WROOM-02 (U3):
+//! ESP32-C6-WROOM-1 (U3):
 //! - GPIO8 = I2C_SDA, GPIO10 = I2C_SCL (4.7k pull-ups): both expanders
 //! - GPIO3 = INT_IN: the input expander's interrupt (10k pull-up)
 //! - GPIO0 = M1_ISENSE_ADC, GPIO1 = M2_ISENSE_ADC (ADC1): motor currents
-//! - GPIO9 = BOOT button (SW2), GPIO2 = strapping pull-up only
-//! - GPIO4-7 = JTAG header (J3), GPIO18/19 = USB (J2), GPIO20/21 = UART0
-//!   (GPIO21 also drives the TX LED)
+//! - GPIO9 = BOOT button (SW2); GPIO8 (I2C_SDA) is a strapping pin too and
+//!   idles high through its pull-up, as booting from flash needs
+//! - GPIO4-7 = JTAG header (J3), GPIO12/13 = USB (J2), GPIO16/17 = UART0
+//!   TX/RX (GPIO16 also drives the TX LED)
 //!
 //! Output expander U14 (TCA9554, A0 high = 0x21), each pin through a
 //! MOSFET (gate pull-down, so off while the expander's pins are inputs):

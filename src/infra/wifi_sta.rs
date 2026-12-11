@@ -4,7 +4,7 @@
 use embassy_net::{Config, DhcpConfig};
 use embassy_time::{Duration, Timer};
 use esp_radio::wifi::sta::StationConfig;
-use esp_radio::wifi::{self, AuthenticationMethod, WifiController, WifiError};
+use esp_radio::wifi::{self, AuthenticationMethodConfig, WifiController, WifiError};
 
 use app_core::config::AppConfig;
 
@@ -16,13 +16,14 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 /// provisioning form with a single password field); WPA3-only, WEP, and enterprise
 /// networks aren't.
 pub fn configure(controller: &mut WifiController<'_>, cfg: &AppConfig) -> Result<(), WifiError> {
-    let mut station_config = StationConfig::default()
-        .with_ssid(cfg.wifi_ssid.clone())
-        .with_password(cfg.wifi_password.clone());
-
-    if cfg.wifi_password.is_empty() {
-        station_config = station_config.with_auth_method(AuthenticationMethod::None);
-    }
+    let authentication = if cfg.wifi_password.is_empty() {
+        AuthenticationMethodConfig::Open
+    } else {
+        AuthenticationMethodConfig::Wpa2Personal(cfg.wifi_password.as_str().try_into()?)
+    };
+    let station_config = StationConfig::default()
+        .with_ssid(cfg.wifi_ssid.as_str().try_into()?)
+        .with_authentication(authentication);
 
     controller.set_config(&wifi::Config::Station(station_config))
 }

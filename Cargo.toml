@@ -1,7 +1,7 @@
 [package]
 edition      = "2024"
 name         = "mqtt_gate"
-rust-version = "1.88"
+rust-version = "1.95"
 version      = "0.1.0"
 
 [[bin]]
@@ -22,17 +22,17 @@ members = ["gate-core", "app-core", "vendor/mqtt-async-embedded"]
 [dependencies]
 app-core  = { path = "app-core" }
 gate-core = { path = "gate-core" }
-esp-hal = { version = "~1.1.0", features = ["esp32c3", "log-04", "unstable"] }
+esp-hal = { version = "~1.2.3", features = ["esp32c6", "log-04", "unstable"] }
 
-esp-rtos = { version = "0.3.0", features = [
+esp-rtos = { version = "0.4.0", features = [
   "embassy",
   "esp-alloc",
   "esp-radio",
-  "esp32c3",
+  "esp32c6",
   "log-04",
 ] }
 
-esp-bootloader-esp-idf = { version = "0.5.0", features = ["esp32c3", "log-04"] }
+esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32c6", "embedded-storage", "log-04"] }
 log                    = "0.4.27"
 
 embassy-net = { version = "0.9.1", features = [
@@ -45,15 +45,15 @@ embassy-net = { version = "0.9.1", features = [
 ] }
 embedded-io = "0.7.1"
 embedded-io-async = "0.7.0"
-esp-alloc = "0.10.0"
-esp-println = { version = "0.17.0", features = ["esp32c3", "log-04"] }
+esp-alloc = "0.11.0"
+esp-println = { version = "0.18.0", features = ["esp32c6", "log-04"] }
 # for more networking protocol support see https://crates.io/crates/edge-net
 embassy-executor = { version = "0.10.0", features = ["log"] }
 embassy-futures = "0.1.2"
 embassy-time = { version = "0.5.0", features = ["log"] }
-esp-radio = { version = "0.18.0", features = [
+esp-radio = { version = "1.0.0-beta.1", features = [
   "esp-alloc",
-  "esp32c3",
+  "esp32c6",
   "log-04",
   "unstable",
   "wifi",
@@ -83,7 +83,7 @@ heapless         = "0.9"
 mqtt-async-embedded = { path = "vendor/mqtt-async-embedded" }
 
 # Flash-persisted config storage
-esp-storage          = { version = "0.9.0", features = ["esp32c3"] }
+esp-storage          = { version = "0.10.0", features = ["esp32c6"] }
 embassy-embedded-hal = "0.6.0"
 sequential-storage   = { version = "7.2.0", features = ["postcard"] }
 

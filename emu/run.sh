@@ -16,8 +16,8 @@ fi
 
 cargo build --release
 mkdir -p target/emu
-espflash save-image --chip esp32c3 --merge --partition-table partitions.csv \
-    target/riscv32imc-unknown-none-elf/release/mqtt_gate target/emu/flash.bin
+espflash save-image --chip esp32c6 --merge --partition-table partitions.csv \
+    target/riscv32imac-unknown-none-elf/release/mqtt_gate target/emu/flash.bin
 
 if [ "${1:-}" = "--build-only" ]; then
     exit 0

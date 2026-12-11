@@ -14,7 +14,9 @@ use app_core::storage::{GateState, LearnedTravelTimes, Store};
 use embassy_embedded_hal::adapter::BlockingAsync;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
-use esp_bootloader_esp_idf::partitions::{self, DataPartitionSubType, FlashRegion, PartitionType};
+use esp_bootloader_esp_idf::partitions::{
+    self, DataPartitionSubType, FlashRegion, NorFlashRegion, PartitionType,
+};
 use esp_storage::FlashStorage;
 
 /// The one `FlashStorage` instance, shared between whoever needs flash at
@@ -38,30 +40,35 @@ impl From<sequential_storage::Error<partitions::Error>> for StorageError {
     }
 }
 
-type AppCfgStore<'a, 'f> = Store<BlockingAsync<FlashRegion<'a, FlashStorage<'f>>>>;
+type AppCfgStore<'r, 'a, 'f> = Store<BlockingAsync<NorFlashRegion<'r, 'a, 'f>>>;
 
-fn open<'a, 'f>(
-    flash: &'a mut FlashStorage<'f>,
-    scratch: &'a mut [u8; PARTITION_TABLE_SCRATCH_LEN],
-) -> Result<AppCfgStore<'a, 'f>, StorageError> {
-    let table =
-        partitions::read_partition_table(flash, scratch).map_err(StorageError::Partition)?;
-    let entry = table
+/// Finds the `app_cfg` partition.
+fn partition<'a, 'f>(flash: &'a mut FlashStorage<'f>) -> Result<FlashRegion<'a, 'f>, StorageError> {
+    let mut scratch = [0u8; PARTITION_TABLE_SCRATCH_LEN];
+    let entry = partitions::read_partition_table(flash, &mut scratch)
+        .map_err(StorageError::Partition)?
         .find_partition(PartitionType::Data(DataPartitionSubType::Undefined))
         .map_err(StorageError::Partition)?
         .ok_or(StorageError::PartitionNotFound)?;
-    Ok(Store::new(BlockingAsync::new(
-        entry.as_embedded_storage(flash),
-    )))
+    Ok(entry.as_flash_region(flash))
+}
+
+fn open<'r, 'a, 'f>(
+    partition: &'r mut FlashRegion<'a, 'f>,
+) -> Result<AppCfgStore<'r, 'a, 'f>, StorageError> {
+    let flash = partition.as_nor_flash().map_err(StorageError::Partition)?;
+    Ok(Store::new(BlockingAsync::new(flash)))
 }
 
 /// Loads the stored config, if any. Missing partition data, a missing item, or a
 /// deserialization error are all treated the same way: "nothing is configured yet",
 /// which is what tells `main()` to fall into provisioning mode.
 pub async fn load(flash: &mut FlashStorage<'_>) -> Option<AppConfig> {
-    let mut scratch = [0u8; PARTITION_TABLE_SCRATCH_LEN];
-    let mut store = open(flash, &mut scratch)
+    let mut partition = partition(flash)
         .inspect_err(|err| log::warn!("app_cfg partition lookup failed: {err:?}"))
+        .ok()?;
+    let mut store = open(&mut partition)
+        .inspect_err(|err| log::warn!("Opening app_cfg failed: {err:?}"))
         .ok()?;
     store
         .load_config()
@@ -72,8 +79,7 @@ pub async fn load(flash: &mut FlashStorage<'_>) -> Option<AppConfig> {
 }
 
 pub async fn save(flash: &mut FlashStorage<'_>, cfg: &AppConfig) -> Result<(), StorageError> {
-    let mut scratch = [0u8; PARTITION_TABLE_SCRATCH_LEN];
-    open(flash, &mut scratch)?.save_config(cfg).await?;
+    open(&mut partition(flash)?)?.save_config(cfg).await?;
     Ok(())
 }
 
@@ -81,9 +87,11 @@ pub async fn save(flash: &mut FlashStorage<'_>, cfg: &AppConfig) -> Result<(), S
 /// treated as "never saved", which is what tells the caller to fall back to
 /// `GateState::default()` (closed, unlocked).
 pub async fn load_gate_state(flash: &mut FlashStorage<'_>) -> Option<GateState> {
-    let mut scratch = [0u8; PARTITION_TABLE_SCRATCH_LEN];
-    let mut store = open(flash, &mut scratch)
+    let mut partition = partition(flash)
         .inspect_err(|err| log::warn!("app_cfg partition lookup failed: {err:?}"))
+        .ok()?;
+    let mut store = open(&mut partition)
+        .inspect_err(|err| log::warn!("Opening app_cfg failed: {err:?}"))
         .ok()?;
     store
         .load_gate_state()
@@ -97,16 +105,17 @@ pub async fn save_gate_state(
     flash: &mut FlashStorage<'_>,
     state: &GateState,
 ) -> Result<(), StorageError> {
-    let mut scratch = [0u8; PARTITION_TABLE_SCRATCH_LEN];
-    open(flash, &mut scratch)?.save_gate_state(state).await?;
+    open(&mut partition(flash)?)?.save_gate_state(state).await?;
     Ok(())
 }
 
 /// Loads the travel times learned from the motor current, if any.
 pub async fn load_travel_times(flash: &mut FlashStorage<'_>) -> Option<LearnedTravelTimes> {
-    let mut scratch = [0u8; PARTITION_TABLE_SCRATCH_LEN];
-    let mut store = open(flash, &mut scratch)
+    let mut partition = partition(flash)
         .inspect_err(|err| log::warn!("app_cfg partition lookup failed: {err:?}"))
+        .ok()?;
+    let mut store = open(&mut partition)
+        .inspect_err(|err| log::warn!("Opening app_cfg failed: {err:?}"))
         .ok()?;
     store
         .load_travel_times()
@@ -120,14 +129,14 @@ pub async fn save_travel_times(
     flash: &mut FlashStorage<'_>,
     times: &LearnedTravelTimes,
 ) -> Result<(), StorageError> {
-    let mut scratch = [0u8; PARTITION_TABLE_SCRATCH_LEN];
-    open(flash, &mut scratch)?.save_travel_times(times).await?;
+    open(&mut partition(flash)?)?
+        .save_travel_times(times)
+        .await?;
     Ok(())
 }
 
 /// Clears the stored config so the next boot falls into provisioning mode.
 pub async fn erase(flash: &mut FlashStorage<'_>) -> Result<(), StorageError> {
-    let mut scratch = [0u8; PARTITION_TABLE_SCRATCH_LEN];
-    open(flash, &mut scratch)?.erase_config().await?;
+    open(&mut partition(flash)?)?.erase_config().await?;
     Ok(())
 }

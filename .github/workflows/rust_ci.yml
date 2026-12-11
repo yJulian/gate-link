@@ -34,7 +34,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
       # The pinned `esp` channel (rust-toolchain.toml) is espup's Xtensa
-      # install; the ESP32-C3 (RISC-V) builds on it via build-std.
+      # install; the ESP32-C6 (RISC-V) builds on it via build-std.
       - name: Setup Rust
         uses: esp-rs/xtensa-toolchain@v1.5
         with:
@@ -61,7 +61,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
       # The pinned `esp` channel (rust-toolchain.toml) is espup's Xtensa
-      # install; the ESP32-C3 (RISC-V) builds on it via build-std.
+      # install; the ESP32-C6 (RISC-V) builds on it via build-std.
       - name: Setup Rust
         uses: esp-rs/xtensa-toolchain@v1.5
         with:

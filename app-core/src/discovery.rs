@@ -96,7 +96,7 @@ pub fn configs(sw_version: &'static str) -> Vec<(&'static str, Vec<u8>)> {
         identifiers: [NODE_ID],
         name: "Gate",
         manufacturer: "mqtt_gate",
-        model: "gate-link (ESP32-C3)",
+        model: "gate-link (ESP32-C6)",
         sw_version,
     };
 

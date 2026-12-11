@@ -227,9 +227,13 @@ class TestNetwork(GateTestCase):
         emu.set(BOOT_BUTTON, True)
 
         # The erase is persistent: the next boot provisions again.
+        def hotspot_starts() -> int:
+            return sum("starting provisioning hotspot" in line for line in emu.log())
+
+        before = hotspot_starts()
         emu.reset()
         self.assertTrue(
-            emu.run_until(lambda: logged_after("POWERON", "starting provisioning hotspot"), 3000),
+            emu.run_until(lambda: hotspot_starts() > before, 3000),
             "\n".join(emu.log()[-20:]),
         )
         # Local control keeps working through all of it.

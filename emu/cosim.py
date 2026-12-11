@@ -196,7 +196,7 @@ class Emulator:
         watch_pins,
         *,
         esp_emu: str = "esp-emu",
-        chip: str = "esp32c3",
+        chip: str = "esp32c6",
         quantum_ms: float = 10.0,
         hostfwd: dict[int, int] | None = None,
         extra_args: tuple[str, ...] = (),

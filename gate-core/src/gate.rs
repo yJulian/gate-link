@@ -1,8 +1,4 @@
-use core::sync::atomic::Ordering;
-
-// The ESP32-C3 has no atomic read-modify-write instructions: `portable-atomic`
-// (single-core, via esp-hal) emulates them there; on the host they are native.
-use portable_atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 
 use embassy_futures::select::{Either3, Either4, select3, select4};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;

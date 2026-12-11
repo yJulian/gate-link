@@ -12,7 +12,7 @@ from cosim import MS, Edge, Emulator
 HERE = os.path.dirname(os.path.abspath(__file__))
 IMAGE = os.environ.get("GATE_EMU_IMAGE", os.path.join(HERE, "..", "target", "emu", "flash.bin"))
 
-# ESP32-C3 GPIOs (src/physical/board.rs).
+# ESP32-C6 GPIOs (src/physical/board.rs).
 BOOT_BUTTON = 9  # held 5 s at boot: erase the stored config (active-low)
 INPUT_INT = 3  # the input expander's interrupt (open drain, active-low)
 I2C_SDA, I2C_SCL = 8, 10

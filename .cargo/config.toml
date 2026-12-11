@@ -1,5 +1,5 @@
-[target.riscv32imc-unknown-none-elf]
-runner = "espflash flash --monitor --chip esp32c3 --partition-table partitions.csv"
+[target.riscv32imac-unknown-none-elf]
+runner = "espflash flash --monitor --chip esp32c6 --partition-table partitions.csv"
 rustflags = [
   # Frame pointers keep the panic backtrace usable on RISC-V.
   "-C", "force-frame-pointers",
@@ -9,7 +9,7 @@ rustflags = [
 ESP_LOG="info"
 
 [build]
-target = "riscv32imc-unknown-none-elf"
+target = "riscv32imac-unknown-none-elf"
 
 [unstable]
 build-std = ["alloc", "core"]
@@ -17,7 +17,7 @@ build-std = ["alloc", "core"]
 [alias]
 # Host-side unit tests of the hardware-independent crates (gate logic, MQTT
 # commands/discovery/provisioning/flash records, the MQTT client). Overrides the
-# ESP32-C3 default target, and - since `build-std` above can only be extended,
+# ESP32-C6 default target, and - since `build-std` above can only be extended,
 # not cleared, from the command line - also builds `std` for the host.
 test-core = [
   "test", "-p", "gate-core", "-p", "app-core", "-p", "mqtt-async-embedded",

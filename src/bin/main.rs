@@ -50,7 +50,7 @@ esp_bootloader_esp_idf::esp_app_desc!();
 /// Drives the embassy-net stack for either the station or the access-point
 /// interface (both are the same concrete `Interface` type from esp-radio).
 #[embassy_executor::task]
-async fn net_task(mut runner: embassy_net::Runner<'static, Interface<'static>>) -> ! {
+async fn net_task(mut runner: embassy_net::Runner<'static, Interface>) -> ! {
     runner.run().await
 }
 
@@ -73,7 +73,7 @@ async fn idle_forever() -> ! {
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
     // generator version: 1.3.0
-    // generator parameters: --chip esp32c3 -o alloc -o unstable-hal -o wifi -o embassy -o ble-trouble -o log -o vscode -o zed -o ci
+    // generator parameters: --chip esp32c6 -o alloc -o unstable-hal -o wifi -o embassy -o ble-trouble -o log -o vscode -o zed -o ci
 
     esp_println::logger::init_logger_from_env();
 
@@ -105,13 +105,11 @@ async fn main(spawner: Spawner) -> ! {
         while start.elapsed() < esp_hal::time::Duration::from_millis(100) {}
     }
 
-    esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 66320);
+    esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 64 * 1024);
     esp_alloc::heap_allocator!(size: 64 * 1024);
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
-    let sw_interrupt =
-        esp_hal::interrupt::software::SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
-    esp_rtos::start(timg0.timer0, sw_interrupt.software_interrupt0);
+    esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
 
     info!("Embassy initialized!");
 
@@ -170,27 +168,26 @@ async fn main(spawner: Spawner) -> ! {
     let adc = Adc::new(peripherals.ADC1, adc_config);
     spawner.spawn(physical::current::task(adc, sensor_a, sensor_b).unwrap());
 
-    let (wifi_controller, interfaces) =
-        match esp_radio::wifi::new(peripherals.WIFI, Default::default()) {
-            Ok(wifi) => wifi,
-            Err(err) => {
-                error!("Failed to initialize Wi-Fi controller: {err:?} - local control only");
-                idle_forever().await
-            }
-        };
+    let wifi_controller = match WifiController::new(peripherals.WIFI, Default::default()) {
+        Ok(controller) => controller,
+        Err(err) => {
+            error!("Failed to initialize Wi-Fi controller: {err:?} - local control only");
+            idle_forever().await
+        }
+    };
 
     let rng = esp_hal::rng::Rng::new();
     let seed = (rng.random() as u64) << 32 | rng.random() as u64;
 
     match app_config {
         Some(cfg) if !cfg.wifi_ssid.is_empty() => {
-            run_station_mode(spawner, wifi_controller, interfaces.station, cfg, seed).await
+            run_station_mode(spawner, wifi_controller, Interface::station(), cfg, seed).await
         }
         _ => {
             run_provisioning_mode(
                 spawner,
                 wifi_controller,
-                interfaces.access_point,
+                Interface::access_point(),
                 flash,
                 seed,
             )
@@ -206,7 +203,7 @@ async fn main(spawner: Spawner) -> ! {
 async fn run_provisioning_mode(
     spawner: Spawner,
     mut controller: WifiController<'static>,
-    interface: Interface<'static>,
+    interface: Interface,
     flash: &'static SharedFlash,
     seed: u64,
 ) -> ! {
@@ -259,7 +256,7 @@ async fn run_provisioning_mode(
 async fn run_station_mode(
     spawner: Spawner,
     mut controller: WifiController<'static>,
-    interface: Interface<'static>,
+    interface: Interface,
     cfg: AppConfig,
     seed: u64,
 ) -> ! {

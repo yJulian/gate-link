@@ -4,7 +4,7 @@
 
 use embassy_net::{Config, Ipv4Address, Ipv4Cidr, StaticConfigV4};
 use esp_radio::wifi::ap::AccessPointConfig;
-use esp_radio::wifi::{self, WifiController, WifiError};
+use esp_radio::wifi::{self, AuthenticationMethodConfig, WifiController, WifiError};
 use heapless::Vec;
 
 /// SSID advertised by the open provisioning hotspot.
@@ -22,7 +22,9 @@ pub const AP_IP: Ipv4Address = Ipv4Address::new(
 
 /// Puts the Wi-Fi radio into (open) access-point mode.
 pub fn configure(controller: &mut WifiController<'_>) -> Result<(), WifiError> {
-    let ap_config = AccessPointConfig::default().with_ssid(AP_SSID);
+    let ap_config = AccessPointConfig::default()
+        .with_ssid(AP_SSID.try_into()?)
+        .with_authentication(AuthenticationMethodConfig::Open);
     controller.set_config(&wifi::Config::AccessPoint(ap_config))
 }
 
