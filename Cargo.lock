@@ -25,7 +25,6 @@ dependencies = [
  "embassy-futures",
  "embassy-time",
  "embedded-hal 1.0.0",
- "embedded-storage-async",
  "gate-core",
  "mqtt-async-embedded",
  "picoserve",
@@ -1004,6 +1003,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ef0e785f54e316f64a1e14a7a2f061a2ea0b038b284902ca71e1e1f5574cf47"
 dependencies = [
  "document-features",
+ "embedded-storage",
  "esp-hal",
  "esp-hal-procmacros",
  "esp-metadata-generated",
@@ -1319,6 +1319,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "gate-board"
+version = "0.1.0"
+dependencies = [
+ "critical-section",
+ "embassy-embedded-hal",
+ "embassy-executor",
+ "embassy-futures",
+ "embassy-sync 0.8.0",
+ "embassy-time",
+ "embedded-hal 1.0.0",
+ "embedded-storage",
+ "embedded-storage-async",
+ "esp-bootloader-esp-idf",
+ "esp-hal",
+ "esp-storage",
+ "gate-core",
+ "log",
+ "nb 1.1.0",
+ "sequential-storage",
+ "static_cell",
+]
+
+[[package]]
 name = "gate-core"
 version = "0.1.0"
 dependencies = [
@@ -1327,7 +1350,10 @@ dependencies = [
  "embassy-sync 0.8.0",
  "embassy-time",
  "embedded-hal 1.0.0",
+ "embedded-storage-async",
  "log",
+ "sequential-storage",
+ "serde",
 ]
 
 [[package]]
@@ -1593,17 +1619,14 @@ name = "mqtt_gate"
 version = "0.1.0"
 dependencies = [
  "app-core",
- "critical-section",
  "edge-dhcp",
  "edge-nal",
  "edge-nal-embassy",
- "embassy-embedded-hal",
  "embassy-executor",
  "embassy-futures",
  "embassy-net",
  "embassy-sync 0.8.0",
  "embassy-time",
- "embedded-hal 1.0.0",
  "embedded-io 0.7.1",
  "embedded-io-async 0.7.0",
  "esp-alloc",
@@ -1612,16 +1635,12 @@ dependencies = [
  "esp-println",
  "esp-radio",
  "esp-rtos",
- "esp-storage",
- "gate-core",
+ "gate-board",
  "heapless 0.9.3",
  "log",
  "mqtt-async-embedded",
- "nb 1.1.0",
  "picoserve",
- "sequential-storage",
  "smoltcp",
- "static_cell",
 ]
 
 [[package]]

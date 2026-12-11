@@ -1,5 +1,8 @@
+# Both firmwares (MQTT and Matter) use this table, so switching between them
+# keeps the gate state and the learned travel times (app_cfg).
 # Name,     Type, SubType,    Offset,   Size,     Flags
 nvs,        data, nvs,        0x9000,   0x6000,
 phy_init,   data, phy,        0xf000,   0x1000,
-factory,    app,  factory,    0x10000,  0x1E0000,
-app_cfg,    data, undefined,  0x1F0000, 0x10000,
+factory,    app,  factory,    0x10000,  0x300000,
+matter,     data, undefined,  0x310000, 0x20000,
+app_cfg,    data, undefined,  0x330000, 0x10000,

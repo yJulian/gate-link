@@ -379,6 +379,72 @@ fn light_barrier_2_stops_closing_only() {
 }
 
 #[test]
+fn barrier_stop_is_reported_until_the_next_movement() {
+    let clock = sim::reset_clock();
+    let log = PinLog::new();
+    let controls = Controls::new();
+    let mut gate = gate(&controls, &log, OPEN, OPEN, false);
+
+    // A broken barrier alone is nothing to report...
+    controls.barrier2_set(true);
+    assert!(!controls.barrier_stop());
+    // ...a movement it refuses is.
+    controls.close();
+    clock.run_until_ready(gate.step(), IMMEDIATELY);
+    assert!(controls.barrier_stop());
+
+    controls.barrier2_set(false);
+    controls.close();
+    let mut step = Box::pin(gate.step());
+    assert!(clock.run_for(&mut step, Duration::from_secs(4)).is_none());
+    assert!(!controls.barrier_stop());
+    controls.barrier1_set(true);
+    clock.run_until_ready(step, IMMEDIATELY);
+    assert!(controls.barrier_stop());
+
+    // Stays reported after the barrier cleared, until the gate moves again.
+    controls.barrier1_set(false);
+    assert!(controls.barrier_stop());
+    controls.open();
+    clock.run_until_ready(gate.step(), LIMIT);
+    assert!(!controls.barrier_stop());
+}
+
+#[test]
+fn refusing_to_close_under_the_wind_lock_is_no_barrier_stop() {
+    let clock = sim::reset_clock();
+    let log = PinLog::new();
+    let controls = Controls::new();
+    let mut gate = gate(&controls, &log, OPEN, OPEN, false);
+
+    controls.close();
+    controls.wind_locked.store(true, Ordering::Relaxed);
+    clock.run_until_ready(gate.step(), IMMEDIATELY);
+    assert_eq!(log.take(), []);
+    assert!(!controls.barrier_stop());
+}
+
+#[test]
+fn at_end_tells_the_ends_from_in_between() {
+    let clock = sim::reset_clock();
+    let log = PinLog::new();
+    let controls = Controls::new();
+    let mut gate = gate(&controls, &log, CLOSED, CLOSED, false);
+    assert_eq!(controls.at_end(), Some(false));
+
+    controls.open();
+    clock.run_until_ready(gate.step(), LIMIT);
+    assert_eq!(controls.at_end(), Some(true));
+
+    controls.close();
+    let mut step = Box::pin(gate.step());
+    assert!(clock.run_for(&mut step, Duration::from_secs(4)).is_none());
+    controls.stop();
+    clock.run_until_ready(step, IMMEDIATELY);
+    assert_eq!(controls.at_end(), None);
+}
+
+#[test]
 fn wind_guard_reverses_closing_and_locks_until_reset() {
     let clock = sim::reset_clock();
     let log = PinLog::new();

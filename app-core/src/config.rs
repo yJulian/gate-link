@@ -1,8 +1,9 @@
 //! Provisioned device configuration: Wi-Fi credentials and MQTT broker settings,
-//! persisted to flash (see [`crate::storage`]) and collected via the firmware's
+//! persisted to flash (see [`gate_core::storage`]) and collected via the firmware's
 //! provisioning HTTP form (`infra::provisioning_http`) when none is stored yet.
 
 use alloc::string::String;
+use gate_core::storage::Record;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_SSID_LEN: usize = 32;
@@ -21,6 +22,10 @@ pub struct AppConfig {
 }
 
 impl sequential_storage::map::PostcardValue<'_> for AppConfig {}
+
+impl Record for AppConfig {
+    const KEY: u8 = 1;
+}
 
 /// Raw fields as submitted by the provisioning HTML form.
 #[derive(Debug, Deserialize)]

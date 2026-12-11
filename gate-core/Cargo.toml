@@ -10,10 +10,15 @@ embassy-futures = "0.1.2"
 embassy-sync    = "0.8.0"
 embassy-time    = "0.5.0"
 embedded-hal    = "1.0.0"
+embedded-storage-async = "0.4.1"
 log             = "0.4.27"
+sequential-storage     = { version = "7.2.0", features = ["postcard"] }
+serde                  = { version = "1", default-features = false, features = ["derive"] }
 
 [dev-dependencies]
 # Host-side test support: a manually advanced clock (with a timer queue that
 # accepts any waker, not just embassy-executor ones) and a std critical section.
 critical-section = { version = "1.2.0", features = ["std"] }
 embassy-time     = { version = "0.5.0", features = ["generic-queue-8", "mock-driver"] }
+# A simulated NOR flash.
+sequential-storage = { version = "7.2.0", features = ["postcard", "_test"] }

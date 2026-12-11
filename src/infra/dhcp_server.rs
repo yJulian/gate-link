@@ -24,7 +24,7 @@ pub async fn task(stack: Stack<'static>) {
 
     // `UdpBuffers`/`Pool` isn't `Sync`, so it can't be a plain `static`; `mk_static!`
     // (backed by `static_cell::StaticCell`, which is `Sync` unconditionally) works around that.
-    let udp_buffers = crate::mk_static!(UdpBuffers<1>, UdpBuffers::new());
+    let udp_buffers = gate_board::mk_static!(UdpBuffers<1>, UdpBuffers::new());
     let udp = Udp::new(stack, udp_buffers);
     let mut socket = match udp
         .bind(SocketAddr::V4(SocketAddrV4::new(

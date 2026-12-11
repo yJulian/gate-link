@@ -12,8 +12,8 @@ use app_core::mqtt::{COMMAND_TOPICS, Command};
 use log::warn;
 use mqtt_async_embedded::packet::QoS;
 
+use crate::app::gate;
 use crate::infra::mqtt_client;
-use crate::physical;
 
 #[embassy_executor::task]
 pub async fn task() -> ! {
@@ -24,7 +24,7 @@ pub async fn task() -> ! {
     loop {
         let message = mqtt_client::receive().await;
         match Command::parse(&message.topic, &message.payload) {
-            Ok(command) => physical::gate::execute(command),
+            Ok(command) => gate::execute(command),
             Err(err) => warn!(
                 "[{}] {err:?}: {:?}",
                 message.topic,

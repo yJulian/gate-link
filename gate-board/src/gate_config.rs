@@ -9,7 +9,7 @@
 //! preserved - which matters for overlapping leaves that must close in a
 //! fixed order.
 //!
-//! Which relays drive leaf A and leaf B is the board's (`physical::board`);
+//! Which relays drive leaf A and leaf B is the board's ([`crate::board`]);
 //! the logic using these values lives (unit-tested) in the `gate-core`
 //! crate.
 
@@ -58,7 +58,7 @@ pub const RELAY_SETTLE: Duration = Duration::from_millis(100);
 pub const WARNING_LIGHT_HALF_PERIOD: Duration = Duration::from_millis(500);
 
 /// Motor current monitoring with one hall-effect current sensor per leaf
-/// (in the motor's common wire), see `physical::current`.
+/// (in the motor's common wire), see [`crate::current`].
 /// A sustained rise in current near the end of the travel is the end stop:
 /// the leaf stops there and its position is corrected; anywhere else it is
 /// an obstacle: both leaves stop and back off. `None` runs on time alone.
@@ -68,8 +68,8 @@ pub const WARNING_LIGHT_HALF_PERIOD: Duration = Duration::from_millis(500);
 /// travel time per direction is learned from whole travels between two
 /// end stops (and kept in flash): the `LEAF_A`/`LEAF_B` durations above
 /// only need to be within -40 %/+40 % of the truth, and a leaf that is
-/// faster or slower than set still finds its end stops. Watch the "Motor Current Leaf
-/// A/B" sensors in Home Assistant during a few runs to check them: running
+/// faster or slower than set still finds its end stops. Watch the motor current
+/// sensors in Home Assistant during a few runs to check them: running
 /// current, the peak at the end stop, and how long the inrush lasts.
 pub const CURRENT_LIMITS: Option<CurrentLimits> = Some(CurrentLimits {
     // ACS724-20AB at 5 V: 100 mV/A, halved by the 10k/10k divider to the

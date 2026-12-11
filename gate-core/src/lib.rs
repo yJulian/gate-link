@@ -6,8 +6,8 @@
 //! `cargo test` on the host (see `.cargo/config.toml` alias `test-core`),
 //! with embassy-time's mock driver standing in for the hardware clock.
 //!
-//! The firmware (`src/physical/gate.rs`) only adds the glue: the static
-//! [`Controls`] instance, MQTT publishing and flash persistence.
+//! The `gate-board` crate only adds the glue to the hardware: the static
+//! [`Controls`] instance, the relays, inputs and sensors, and flash access.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -17,7 +17,9 @@ pub mod expander;
 mod gate;
 mod inputs;
 mod motor;
+mod outputs;
 mod relays;
+pub mod storage;
 mod warning_light;
 
 #[cfg(test)]
@@ -28,5 +30,6 @@ pub use debounce::Debouncer;
 pub use gate::{Controls, CoverState, Gate, GateCommand, Leaf, Snapshot, TravelTimes};
 pub use inputs::{InputBank, InputEvents, InputKind};
 pub use motor::{Direction, LeafTiming, Motor};
+pub use outputs::Output;
 pub use relays::{MotorRelays, OpenClose, PowerDirection};
 pub use warning_light::warning_light;

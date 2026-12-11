@@ -10,25 +10,15 @@
 use app_core::config::AppConfig;
 use embassy_executor::Spawner;
 use embassy_net::StackResources;
-use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Timer};
-use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcConfig, Attenuation};
 use esp_hal::clock::CpuClock;
-use esp_hal::gpio::{AnyPin, Input, InputConfig, Pin, Pull};
-use esp_hal::i2c::master::{Config as I2cConfig, I2c, SoftwareTimeout};
-use esp_hal::time::Rate;
 use esp_hal::timer::timg::TimerGroup;
 use esp_radio::wifi::{Interface, WifiController};
-use esp_storage::FlashStorage;
-use gate_core::PowerDirection;
-use log::{error, info};
-use mqtt_gate::app::{discovery, mqtt_handler};
-use mqtt_gate::infra::storage::SharedFlash;
-use mqtt_gate::infra::{
-    dhcp_server, mqtt_client, provisioning_http, reset_button, storage, wifi_ap, wifi_sta,
-};
-use mqtt_gate::mk_static;
-use mqtt_gate::physical::{self, board, gate_config};
+use gate_board::storage::{self, SharedFlash};
+use gate_board::{BoardPins, board, boot_button, mk_static};
+use log::{error, info, warn};
+use mqtt_gate::app::{discovery, gate, mqtt_handler};
+use mqtt_gate::infra::{dhcp_server, mqtt_client, provisioning_http, wifi_ap, wifi_sta};
 use picoserve::AppBuilder as _;
 
 #[panic_handler]
@@ -54,10 +44,6 @@ async fn net_task(mut runner: embassy_net::Runner<'static, Interface>) -> ! {
     runner.run().await
 }
 
-fn pulled_up_input(pin: AnyPin<'static>) -> Input<'static> {
-    Input::new(pin, InputConfig::default().with_pull(Pull::Up))
-}
-
 /// Keeps a mode function alive (and with it whatever it owns, e.g. the Wi-Fi
 /// controller) once all its work has been handed off to spawned tasks.
 async fn idle_forever() -> ! {
@@ -80,30 +66,9 @@ async fn main(spawner: Spawner) -> ! {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
 
-    // --- The gate-link board's wiring: see `physical::board`. Timing (run
-    // times, per-leaf initial delays) lives in `physical::gate_config`. ---
-    //
-    // Every relay and triac sits behind the output expander, which keeps its
-    // state across a reset of the chip: it is taken over first, before
-    // anything else, so the motors are off as early as possible after reset.
-    // Without it there is no local control at all, so this keeps trying.
-    let i2c = I2c::new(
-        peripherals.I2C0,
-        I2cConfig::default()
-            .with_frequency(Rate::from_khz(400))
-            .with_software_timeout(SoftwareTimeout::Transaction(
-                esp_hal::time::Duration::from_millis(10),
-            )),
-    )
-    .expect("I2C config")
-    .with_sda(peripherals.GPIO8)
-    .with_scl(peripherals.GPIO10);
-    board::install_bus(i2c);
-    while let Err(err) = board::OUTPUTS.init() {
-        error!("Output expander unreachable: {err:?} - retrying");
-        let start = esp_hal::time::Instant::now();
-        while start.elapsed() < esp_hal::time::Duration::from_millis(100) {}
-    }
+    // First of all every relay and triac off: the output expander keeps its
+    // state across a reset of the chip.
+    gate_board::take_over_outputs(peripherals.I2C0, peripherals.GPIO8, peripherals.GPIO10);
 
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 64 * 1024);
     esp_alloc::heap_allocator!(size: 64 * 1024);
@@ -113,60 +78,29 @@ async fn main(spawner: Spawner) -> ! {
 
     info!("Embassy initialized!");
 
-    // `FlashStorage::new` panics if called more than once, so this is the one and
-    // only instance for the whole program's lifetime, shared behind a mutex - the
-    // gate task persists position/wind-lock state through it while provisioning
-    // may concurrently need it to save the submitted config.
-    let flash = mk_static!(
-        SharedFlash,
-        Mutex::new(FlashStorage::new(peripherals.FLASH))
-    );
+    let flash = storage::share(peripherals.FLASH);
 
-    // GPIO9 = the board's BOOT button (SW2). Held for 5s at boot, this clears
-    // the stored config and drops the device back into provisioning mode.
-    let mut boot_button = pulled_up_input(peripherals.GPIO9.degrade());
-    reset_button::check_and_maybe_erase(&mut boot_button, &mut *flash.lock().await).await;
-
-    let app_config = storage::load(&mut *flash.lock().await).await;
-    let gate_state = storage::load_gate_state(&mut *flash.lock().await)
-        .await
-        .unwrap_or_default();
+    // The BOOT button held for 5s at boot clears the stored config and drops
+    // the device back into provisioning mode.
+    let button = boot_button::button(peripherals.GPIO9);
+    if boot_button::held_for(&button, boot_button::RESET_HOLD).await {
+        warn!("Reset button held - erasing stored config");
+        if let Err(err) = storage::remove::<AppConfig>(&mut *flash.lock().await).await {
+            error!("Failed to erase the stored config: {err:?}");
+        }
+    }
+    let app_config = storage::load::<AppConfig>(&mut *flash.lock().await).await;
 
     // Local gate control is started before - and independently of - any
     // networking: push button, radio remote, wind guard and light barriers
     // keep working without Wi-Fi/MQTT and even in provisioning mode.
-    let relays = |power, direction| {
-        PowerDirection::new(
-            board::OUTPUTS.pin(power),
-            board::OUTPUTS.pin(direction),
-            gate_config::DIRECTION_RELAY_ENERGIZED_FOR,
-            gate_config::RELAY_SETTLE,
-        )
+    let pins = BoardPins {
+        input_interrupt: peripherals.GPIO3,
+        current_a: peripherals.GPIO0,
+        current_b: peripherals.GPIO1,
+        adc: peripherals.ADC1,
     };
-    let leaf_a = physical::gate::MotorSettings {
-        relays: relays(board::M1_PWR, board::M1_DIR),
-        timing: gate_config::LEAF_A,
-        initial_position: gate_state.leaf_a_position,
-    };
-    let leaf_b = physical::gate::MotorSettings {
-        relays: relays(board::M2_PWR, board::M2_DIR),
-        timing: gate_config::LEAF_B,
-        initial_position: gate_state.leaf_b_position,
-    };
-    spawner.spawn(physical::gate::task(leaf_a, leaf_b, flash, gate_state.wind_locked).unwrap());
-    spawner.spawn(physical::gate::warning_light_task(board::OUTPUTS.pin(board::SSR1)).unwrap());
-    // INT_IN has its own pull-up on the board.
-    let input_interrupt = Input::new(peripherals.GPIO3, InputConfig::default());
-    spawner.spawn(physical::inputs::task(input_interrupt).unwrap());
-
-    // Motor current sensors on ADC1 (11 dB: 0..~2.5 V, curve-calibrated to mV).
-    let mut adc_config = AdcConfig::new();
-    let sensor_a =
-        adc_config.enable_pin_with_cal::<_, AdcCalCurve<_>>(peripherals.GPIO0, Attenuation::_11dB);
-    let sensor_b =
-        adc_config.enable_pin_with_cal::<_, AdcCalCurve<_>>(peripherals.GPIO1, Attenuation::_11dB);
-    let adc = Adc::new(peripherals.ADC1, adc_config);
-    spawner.spawn(physical::current::task(adc, sensor_a, sensor_b).unwrap());
+    gate_board::start(spawner, pins, flash, gate::HOOKS).await;
 
     let wifi_controller = match WifiController::new(peripherals.WIFI, Default::default()) {
         Ok(controller) => controller,

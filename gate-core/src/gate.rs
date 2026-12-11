@@ -1,3 +1,4 @@
+use core::fmt::{self, Display, Formatter};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 
 use embassy_futures::select::{Either3, Either4, select3, select4};
@@ -127,6 +128,9 @@ pub struct Controls {
     /// Set when the motor current stopped the last movement short of an
     /// end (an obstacle); cleared when the next movement is commanded.
     obstacle: AtomicBool,
+    /// Set when a light barrier stopped or refused the last movement;
+    /// cleared when the next movement is commanded.
+    barrier_stop: AtomicBool,
 }
 
 impl Default for Controls {
@@ -153,6 +157,7 @@ impl Controls {
             current_seq: [AtomicU32::new(0), AtomicU32::new(0)],
             energized: [AtomicBool::new(false), AtomicBool::new(false)],
             obstacle: AtomicBool::new(false),
+            barrier_stop: AtomicBool::new(false),
         }
     }
 
@@ -281,6 +286,22 @@ impl Controls {
         self.obstacle.load(Ordering::Relaxed)
     }
 
+    /// Whether a light barrier stopped or refused the last movement. Stays
+    /// set until the next movement.
+    pub fn barrier_stop(&self) -> bool {
+        self.barrier_stop.load(Ordering::Relaxed)
+    }
+
+    /// Whether the gate is at an end: `Some(true)` fully open, `Some(false)`
+    /// fully closed, `None` in between. While it moves: where it started.
+    pub fn at_end(&self) -> Option<bool> {
+        match self.position.load(Ordering::Relaxed) {
+            POS_CLOSED => Some(false),
+            POS_OPEN => Some(true),
+            _ => None,
+        }
+    }
+
     /// The warning light blinks while the gate moves (including initial
     /// delays) and for as long as the light barrier bypass is armed.
     pub fn warning_light_active(&self) -> bool {
@@ -302,19 +323,26 @@ impl Controls {
 
     /// Why the gate may not move in `direction` right now, if anything.
     /// Checked by the gate before and continuously during every movement.
-    fn blocked(&self, direction: Direction) -> Option<&'static str> {
+    fn blocked(&self, direction: Direction) -> Option<Blocked> {
         let barriers_checked = !self.barrier_bypass();
         if barriers_checked && self.barrier1_active.load(Ordering::Relaxed) {
-            Some("light barrier 1 interrupted")
+            Some(Blocked::Barrier1)
         } else if barriers_checked
             && direction == Direction::Closing
             && self.barrier2_active.load(Ordering::Relaxed)
         {
-            Some("light barrier 2 interrupted")
+            Some(Blocked::Barrier2)
         } else if direction == Direction::Closing && self.wind_locked() {
-            Some("wind lock engaged")
+            Some(Blocked::WindLock)
         } else {
             None
+        }
+    }
+
+    /// The gate stopped, or didn't start, because of `reason`.
+    fn note_blocked(&self, reason: Blocked) {
+        if reason != Blocked::WindLock {
+            self.barrier_stop.store(true, Ordering::Relaxed);
         }
     }
 
@@ -341,6 +369,24 @@ impl Controls {
         self.current_direction.store(value, Ordering::Relaxed);
         self.last_direction.store(value, Ordering::Relaxed);
         self.light_changed.signal(());
+    }
+}
+
+/// Why the gate may not move (see [`Controls::blocked`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Blocked {
+    Barrier1,
+    Barrier2,
+    WindLock,
+}
+
+impl Display for Blocked {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Blocked::Barrier1 => "light barrier 1 interrupted",
+            Blocked::Barrier2 => "light barrier 2 interrupted",
+            Blocked::WindLock => "wind lock engaged",
+        })
     }
 }
 
@@ -539,6 +585,7 @@ impl<'c, R: MotorRelays> Gate<'c, R> {
     /// any new command interrupts it.
     async fn run(&mut self, direction: Direction) -> Option<GateCommand> {
         self.controls.obstacle.store(false, Ordering::Relaxed);
+        self.controls.barrier_stop.store(false, Ordering::Relaxed);
         match self.drive(direction, None).await {
             Outcome::Done(pending) => pending,
             Outcome::Obstacle => {
@@ -573,6 +620,7 @@ impl<'c, R: MotorRelays> Gate<'c, R> {
         let controls = self.controls;
         if let Some(reason) = controls.blocked(direction) {
             warn!("Not moving: {reason}");
+            controls.note_blocked(reason);
             return Outcome::Done(None);
         }
         controls.set_direction(direction);
@@ -593,6 +641,7 @@ impl<'c, R: MotorRelays> Gate<'c, R> {
         let result = loop {
             if let Some(reason) = controls.blocked(direction) {
                 warn!("Stopping: {reason}");
+                controls.note_blocked(reason);
                 break Outcome::Done(None);
             }
 

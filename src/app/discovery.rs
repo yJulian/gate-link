@@ -8,8 +8,8 @@
 
 use mqtt_async_embedded::packet::QoS;
 
+use crate::app::gate;
 use crate::infra::mqtt_client;
-use crate::physical;
 
 pub fn publish_all() {
     for (topic, payload) in app_core::discovery::configs(env!("CARGO_PKG_VERSION")) {
@@ -22,7 +22,7 @@ pub async fn task() -> ! {
     loop {
         mqtt_client::wait_connected().await;
         publish_all();
-        physical::gate::publish_state();
-        physical::outputs::publish_state();
+        gate::publish_state();
+        gate::publish_outputs();
     }
 }

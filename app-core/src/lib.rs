@@ -1,6 +1,6 @@
 //! Hardware-independent firmware logic outside of gate control: the
-//! provisioning config, what the gate means over MQTT (commands, state,
-//! Home Assistant discovery) and the flash records.
+//! provisioning config and what the gate means over MQTT (commands, state,
+//! Home Assistant discovery).
 //!
 //! Like `gate-core`, free of any ESP32/Wi-Fi dependency, so it also runs as
 //! plain `cargo test` on the host (`cargo test-core`, see
@@ -15,4 +15,3 @@ pub mod config;
 pub mod discovery;
 pub mod mqtt;
 pub mod provisioning;
-pub mod storage;

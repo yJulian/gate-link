@@ -14,14 +14,19 @@ partition_table = "partitions.csv"
 [workspace]
 # Hardware-independent crates, unit-tested on the host (`cargo test-core`,
 # see .cargo/config.toml):
-# - gate-core: gate control logic (relay timing, safety inputs, warning light)
-# - app-core: provisioning config, MQTT commands/state/discovery, flash records
+# - gate-core: gate control logic (relay timing, safety inputs, warning
+#   light), flash records
+# - app-core: provisioning config, MQTT commands/state/discovery
 # - vendor/mqtt-async-embedded: the patched MQTT client
-members = ["gate-core", "app-core", "vendor/mqtt-async-embedded"]
+# And for the hardware:
+# - gate-board: local gate control on the board, shared with the Matter
+#   firmware (matter/, a workspace of its own)
+members = ["gate-core", "app-core", "gate-board", "vendor/mqtt-async-embedded"]
+exclude = ["matter"]
 
 [dependencies]
-app-core  = { path = "app-core" }
-gate-core = { path = "gate-core" }
+app-core   = { path = "app-core" }
+gate-board = { path = "gate-board" }
 esp-hal = { version = "~1.2.3", features = ["esp32c6", "log-04", "unstable"] }
 
 esp-rtos = { version = "0.4.0", features = [
@@ -72,20 +77,11 @@ smoltcp = { version = "0.13.0", default-features = false, features = [
   "socket-udp",
 ] }
 
-critical-section = "1.2.0"
-embedded-hal     = "1.0.0"
-nb               = "1.1.0"
-static_cell      = "2.1.1"
 heapless         = "0.9"
 
 # Vendored + patched fork (adds CONNECT username/password support and a working
 # PUBLISH encoder that the crates.io release lacks) — see vendor/mqtt-async-embedded/README.md.
 mqtt-async-embedded = { path = "vendor/mqtt-async-embedded" }
-
-# Flash-persisted config storage
-esp-storage          = { version = "0.10.0", features = ["esp32c6"] }
-embassy-embedded-hal = "0.6.0"
-sequential-storage   = { version = "7.2.0", features = ["postcard"] }
 
 # Provisioning HTTP server + AP-mode DHCP server
 picoserve        = { version = "0.18.0", features = ["alloc", "embassy"] }

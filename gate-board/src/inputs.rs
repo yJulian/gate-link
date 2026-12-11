@@ -1,6 +1,6 @@
 //! The eight opto-isolated inputs, read as one port from the input expander
-//! and wired to `crate::physical::gate` (which input is what:
-//! `physical::board`).
+//! and wired to the gate (which input is what:
+//! [`crate::board`]).
 //!
 //! The port is sampled every 10 ms while anything is going on, and what
 //! each sample means - debounced presses for buttons and pulses, every
@@ -15,11 +15,11 @@ use esp_hal::gpio::Input;
 use gate_core::InputBank;
 use log::{info, warn};
 
-use crate::physical::board::{
+use crate::board::{
     self, BARRIER_BYPASS, INPUT_KINDS, LIGHT_BARRIER1, LIGHT_BARRIER2, PUSH_BUTTON, RADIO,
     WIND_RESET, WIND_SENSOR,
 };
-use crate::physical::gate;
+use crate::{Hooks, gate};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Consecutive identical samples needed to accept a press or a release
@@ -32,26 +32,33 @@ const FAIL_SAFE_AFTER: u8 = 5;
 /// Longest sleep while nothing happens.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 
-fn pressed(input: u8) {
+fn pressed(input: u8, hooks: Hooks) {
+    let controls = gate::controls();
     match input {
-        PUSH_BUTTON | RADIO => gate::impulse(),
-        WIND_SENSOR => gate::wind_trigger(),
-        WIND_RESET => gate::reset_wind_lock(),
-        BARRIER_BYPASS => gate::arm_barrier_bypass(),
+        PUSH_BUTTON | RADIO => controls.impulse(),
+        WIND_SENSOR => controls.wind_trigger(),
+        WIND_RESET => controls.reset_wind_lock(),
+        BARRIER_BYPASS => {
+            // A press only ever arms it. The gate itself doesn't announce
+            // that (until it's used up).
+            controls.set_barrier_bypass(true);
+            (hooks.state_changed)();
+        }
         _ => {}
     }
 }
 
 fn level(input: u8, active: bool) {
+    let controls = gate::controls();
     match input {
-        LIGHT_BARRIER1 => gate::barrier1_set(active),
-        LIGHT_BARRIER2 => gate::barrier2_set(active),
+        LIGHT_BARRIER1 => controls.barrier1_set(active),
+        LIGHT_BARRIER2 => controls.barrier2_set(active),
         _ => {}
     }
 }
 
 #[embassy_executor::task]
-pub async fn task(mut interrupt: Input<'static>) -> ! {
+pub async fn task(mut interrupt: Input<'static>, hooks: Hooks) -> ! {
     let mut expander = board::inputs();
     let mut bank = InputBank::new(INPUT_KINDS, STABLE_SAMPLES, FAIL_SAFE_AFTER);
     let mut configured = false;
@@ -77,7 +84,7 @@ pub async fn task(mut interrupt: Input<'static>) -> ! {
         let events = bank.sample(port);
         for input in 0..8 {
             if events.pressed & 1 << input != 0 {
-                pressed(input);
+                pressed(input, hooks);
             }
             if events.changed & 1 << input != 0 {
                 level(input, events.active & 1 << input != 0);

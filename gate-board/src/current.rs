@@ -21,8 +21,9 @@ use esp_hal::peripherals::{ADC1, GPIO0, GPIO1};
 use gate_core::{Leaf, RmsWindow, SensorCheck};
 use log::warn;
 
-use crate::physical::gate;
-use crate::physical::gate_config::{
+use crate::Hooks;
+use crate::gate;
+use crate::gate_config::{
     CURRENT_IDLE_PAUSE, CURRENT_LIMITS, CURRENT_PUBLISH_EVERY, CURRENT_SAMPLE_PERIOD,
     CURRENT_WINDOW,
 };
@@ -48,10 +49,12 @@ pub async fn task(
     mut adc: Adc<'static, ADC1<'static>, Blocking>,
     mut sensor_a: SensorPin<GPIO0<'static>>,
     mut sensor_b: SensorPin<GPIO1<'static>>,
+    hooks: Hooks,
 ) {
     let Some(limits) = CURRENT_LIMITS else {
         return;
     };
+    let controls = gate::controls();
     let leaves = [Leaf::A, Leaf::B];
     let mut windows = [RmsWindow::new(); 2];
     let mut checks = [SensorCheck::new(); 2];
@@ -68,8 +71,8 @@ pub async fn task(
             for (i, leaf) in leaves.into_iter().enumerate() {
                 let ma = limits.ma(windows[i].take_rms_mv().unwrap_or(0));
                 let trusted = !checks[i].is_faulty();
-                if checks[i].sample(&limits, gate::energized(leaf), ma, now) {
-                    gate::current_sample(leaf, ma);
+                if checks[i].sample(&limits, controls.energized(leaf), ma, now) {
+                    controls.current_sample(leaf, ma);
                 } else if trusted {
                     warn!(
                         "Leaf {leaf:?}: current sensor reads {ma} mA with the motor off - \
@@ -78,11 +81,11 @@ pub async fn task(
                 }
             }
 
-            let running = leaves.into_iter().any(gate::energized);
+            let running = leaves.into_iter().any(|leaf| controls.energized(leaf));
             count = count.wrapping_add(1);
             if (running && count.is_multiple_of(CURRENT_PUBLISH_EVERY)) || (was_running && !running)
             {
-                gate::publish_currents();
+                (hooks.currents_measured)();
             }
             was_running = running;
             if !running {

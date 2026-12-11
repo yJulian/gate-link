@@ -14,26 +14,21 @@ type PartitionFlash = MockFlashBase<16, 4, 1024>;
 /// hundred writes.
 type SmallFlash = MockFlashBase<4, 4, 256>;
 
-fn config() -> AppConfig {
-    AppConfig {
-        wifi_ssid: "Home".into(),
-        wifi_password: "wifi-secret".into(),
-        mqtt_host: "192.168.1.10".into(),
-        mqtt_port: 1883,
-        mqtt_username: Some("ha".into()),
-        mqtt_password: Some("mqtt-secret".into()),
-    }
+/// Stands in for a firmware's own configuration record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Config {
+    secret: [u32; 24],
 }
 
-fn largest_config() -> AppConfig {
-    use crate::config::{MAX_CRED_LEN, MAX_HOST_LEN, MAX_PSK_LEN, MAX_SSID_LEN};
-    AppConfig {
-        wifi_ssid: "s".repeat(MAX_SSID_LEN),
-        wifi_password: "p".repeat(MAX_PSK_LEN),
-        mqtt_host: "h".repeat(MAX_HOST_LEN),
-        mqtt_port: u16::MAX,
-        mqtt_username: Some("u".repeat(MAX_CRED_LEN)),
-        mqtt_password: Some("w".repeat(MAX_CRED_LEN)),
+impl PostcardValue<'_> for Config {}
+
+impl Record for Config {
+    const KEY: u8 = 1;
+}
+
+fn config() -> Config {
+    Config {
+        secret: core::array::from_fn(|i| 0xDEAD_BEEF ^ i as u32),
     }
 }
 
@@ -54,8 +49,8 @@ fn blank_flash_has_nothing_stored() {
     let mut flash = partition();
     let mut store = Store::new(&mut flash);
     block_on(async {
-        assert_eq!(store.load_config().await.unwrap(), None);
-        assert_eq!(store.load_gate_state().await.unwrap(), None);
+        assert_eq!(store.load::<Config>().await.unwrap(), None);
+        assert_eq!(store.load::<GateState>().await.unwrap(), None);
     });
 }
 
@@ -64,14 +59,14 @@ fn records_survive_a_reboot() {
     let mut flash = partition();
     block_on(async {
         let mut store = Store::new(&mut flash);
-        store.save_config(&config()).await.unwrap();
-        store.save_gate_state(&state(42)).await.unwrap();
+        store.save(&config()).await.unwrap();
+        store.save(&state(42)).await.unwrap();
     });
     // A fresh `Store` re-reads everything from flash, like after a reset.
     block_on(async {
         let mut store = Store::new(&mut flash);
-        assert_eq!(store.load_config().await.unwrap(), Some(config()));
-        assert_eq!(store.load_gate_state().await.unwrap(), Some(state(42)));
+        assert_eq!(store.load::<Config>().await.unwrap(), Some(config()));
+        assert_eq!(store.load::<GateState>().await.unwrap(), Some(state(42)));
     });
 }
 
@@ -89,18 +84,18 @@ fn travel_times_are_a_record_of_their_own() {
     let mut flash = partition();
     block_on(async {
         let mut store = Store::new(&mut flash);
-        assert_eq!(store.load_travel_times().await.unwrap(), None);
-        store.save_gate_state(&state(42)).await.unwrap();
-        store.save_travel_times(&travel_times()).await.unwrap();
+        assert_eq!(store.load::<LearnedTravelTimes>().await.unwrap(), None);
+        store.save(&state(42)).await.unwrap();
+        store.save(&travel_times()).await.unwrap();
     });
     block_on(async {
         let mut store = Store::new(&mut flash);
         assert_eq!(
-            store.load_travel_times().await.unwrap(),
+            store.load::<LearnedTravelTimes>().await.unwrap(),
             Some(travel_times())
         );
         // The gate state is untouched, in its old format.
-        assert_eq!(store.load_gate_state().await.unwrap(), Some(state(42)));
+        assert_eq!(store.load::<GateState>().await.unwrap(), Some(state(42)));
     });
 }
 
@@ -113,33 +108,23 @@ fn travel_times_convert_to_and_from_the_gate() {
 }
 
 #[test]
-fn largest_valid_config_fits() {
-    let mut flash = partition();
-    block_on(async {
-        let mut store = Store::new(&mut flash);
-        store.save_config(&largest_config()).await.unwrap();
-        assert_eq!(store.load_config().await.unwrap(), Some(largest_config()));
-    });
-}
-
-#[test]
-fn erasing_the_config_keeps_the_gate_state() {
+fn removing_the_config_keeps_the_gate_state() {
     // Erasing overwrites already-written words, like the ESP32 flash allows.
     let flash = MockFlashBase::<16, 4, 1024>::new(WriteCountCheck::Twice, None, true);
     let flash = block_on(async {
         let mut store = Store::new(flash);
-        store.save_config(&config()).await.unwrap();
-        store.save_gate_state(&state(7)).await.unwrap();
-        store.save_travel_times(&travel_times()).await.unwrap();
-        store.erase_config().await.unwrap();
+        store.save(&config()).await.unwrap();
+        store.save(&state(7)).await.unwrap();
+        store.save(&travel_times()).await.unwrap();
+        store.remove::<Config>().await.unwrap();
         store.into_flash()
     });
     block_on(async {
         let mut store = Store::new(flash);
-        assert_eq!(store.load_config().await.unwrap(), None);
-        assert_eq!(store.load_gate_state().await.unwrap(), Some(state(7)));
+        assert_eq!(store.load::<Config>().await.unwrap(), None);
+        assert_eq!(store.load::<GateState>().await.unwrap(), Some(state(7)));
         assert_eq!(
-            store.load_travel_times().await.unwrap(),
+            store.load::<LearnedTravelTimes>().await.unwrap(),
             Some(travel_times())
         );
     });
@@ -152,15 +137,15 @@ fn config_survives_years_of_gate_state_writes() {
     let mut flash = partition();
     block_on(async {
         let mut store = Store::new(&mut flash);
-        store.save_config(&config()).await.unwrap();
+        store.save(&config()).await.unwrap();
         for n in 0..10_000 {
-            store.save_gate_state(&state(n)).await.unwrap();
+            store.save(&state(n)).await.unwrap();
         }
     });
     block_on(async {
         let mut store = Store::new(&mut flash);
-        assert_eq!(store.load_config().await.unwrap(), Some(config()));
-        assert_eq!(store.load_gate_state().await.unwrap(), Some(state(9_999)));
+        assert_eq!(store.load::<Config>().await.unwrap(), Some(config()));
+        assert_eq!(store.load::<GateState>().await.unwrap(), Some(state(9_999)));
     });
 }
 
@@ -173,8 +158,8 @@ fn power_loss_while_saving_never_loses_or_corrupts_data() {
         let mut flash = SmallFlash::new(WriteCountCheck::OnceOnly, None, true);
         block_on(async {
             let mut store = Store::new(&mut flash);
-            store.save_config(&config()).await.unwrap();
-            store.save_gate_state(&state(0)).await.unwrap();
+            store.save(&config()).await.unwrap();
+            store.save(&state(0)).await.unwrap();
         });
 
         flash.bytes_until_shutoff = Some(cut);
@@ -183,7 +168,7 @@ fn power_loss_while_saving_never_loses_or_corrupts_data() {
         block_on(async {
             let mut store = Store::new(&mut flash);
             for n in 1..400 {
-                if store.save_gate_state(&state(n)).await.is_err() {
+                if store.save(&state(n)).await.is_err() {
                     power_lost = true;
                     return;
                 }
@@ -198,18 +183,18 @@ fn power_loss_while_saving_never_loses_or_corrupts_data() {
         block_on(async {
             let mut store = Store::new(&mut flash);
             assert_eq!(
-                store.load_config().await.unwrap(),
+                store.load::<Config>().await.unwrap(),
                 Some(config()),
                 "config lost (cut after {cut} bytes)"
             );
-            let gate_state = store.load_gate_state().await.unwrap();
+            let gate_state = store.load::<GateState>().await.unwrap();
             assert!(
                 gate_state == Some(state(saved)) || gate_state == Some(state(saved + 1)),
                 "cut after {cut} bytes: got {gate_state:?}, last saved {saved}"
             );
             // And the store keeps working afterwards.
-            store.save_gate_state(&state(1000)).await.unwrap();
-            assert_eq!(store.load_gate_state().await.unwrap(), Some(state(1000)));
+            store.save(&state(1000)).await.unwrap();
+            assert_eq!(store.load::<GateState>().await.unwrap(), Some(state(1000)));
         });
         cut += 7;
     }
@@ -235,9 +220,9 @@ fn power_loss_while_saving_travel_times_never_loses_or_corrupts_data() {
         let mut flash = SmallFlash::new(WriteCountCheck::OnceOnly, None, true);
         block_on(async {
             let mut store = Store::new(&mut flash);
-            store.save_config(&config()).await.unwrap();
-            store.save_gate_state(&state(0)).await.unwrap();
-            store.save_travel_times(&times(0)).await.unwrap();
+            store.save(&config()).await.unwrap();
+            store.save(&state(0)).await.unwrap();
+            store.save(&times(0)).await.unwrap();
         });
 
         flash.bytes_until_shutoff = Some(cut);
@@ -249,14 +234,14 @@ fn power_loss_while_saving_travel_times_never_loses_or_corrupts_data() {
             let mut store = Store::new(&mut flash);
             for n in 1..300 {
                 writing_state = n;
-                if store.save_gate_state(&state(n)).await.is_err() {
+                if store.save(&state(n)).await.is_err() {
                     power_lost = true;
                     return;
                 }
                 saved_state = n;
                 if n % 3 == 0 {
                     writing_times = n;
-                    if store.save_travel_times(&times(n)).await.is_err() {
+                    if store.save(&times(n)).await.is_err() {
                         power_lost = true;
                         return;
                     }
@@ -272,22 +257,25 @@ fn power_loss_while_saving_travel_times_never_loses_or_corrupts_data() {
         block_on(async {
             let mut store = Store::new(&mut flash);
             assert_eq!(
-                store.load_config().await.unwrap(),
+                store.load::<Config>().await.unwrap(),
                 Some(config()),
                 "config lost (cut after {cut} bytes)"
             );
-            let gate_state = store.load_gate_state().await.unwrap();
+            let gate_state = store.load::<GateState>().await.unwrap();
             assert!(
                 gate_state == Some(state(saved_state)) || gate_state == Some(state(writing_state)),
                 "cut after {cut} bytes: gate state {gate_state:?}, last saved {saved_state}"
             );
-            let travel = store.load_travel_times().await.unwrap();
+            let travel = store.load::<LearnedTravelTimes>().await.unwrap();
             assert!(
                 travel == Some(times(saved_times)) || travel == Some(times(writing_times)),
                 "cut after {cut} bytes: travel times {travel:?}, last saved {saved_times}"
             );
-            store.save_travel_times(&times(1000)).await.unwrap();
-            assert_eq!(store.load_travel_times().await.unwrap(), Some(times(1000)));
+            store.save(&times(1000)).await.unwrap();
+            assert_eq!(
+                store.load::<LearnedTravelTimes>().await.unwrap(),
+                Some(times(1000))
+            );
         });
         cut += 7;
     }

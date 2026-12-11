@@ -5,7 +5,10 @@
 use std::collections::BTreeSet;
 use std::string::{String, ToString};
 
+use embassy_futures::block_on;
+use gate_core::storage::Store;
 use picoserve::url_encoded::{UrlEncodedString, deserialize_form};
+use sequential_storage::mock_flash::{MockFlashBase, WriteCountCheck};
 
 use super::*;
 use crate::provisioning::form_page;
@@ -164,4 +167,24 @@ fn validation_error_is_shown_in_the_form() {
     let page = form_page(Some("SSID is too long"));
     assert!(page.contains("SSID is too long"));
     assert!(!form_page(None).contains("color:red"));
+}
+
+#[test]
+fn largest_valid_config_fits_into_flash() {
+    let config = AppConfig {
+        wifi_ssid: "s".repeat(MAX_SSID_LEN),
+        wifi_password: "p".repeat(MAX_PSK_LEN),
+        mqtt_host: "h".repeat(MAX_HOST_LEN),
+        mqtt_port: u16::MAX,
+        mqtt_username: Some("u".repeat(MAX_CRED_LEN)),
+        mqtt_password: Some("w".repeat(MAX_CRED_LEN)),
+    };
+    // Like the ESP32's `app_cfg` partition: 4-byte words, 4 KiB pages.
+    let mut flash = MockFlashBase::<16, 4, 1024>::new(WriteCountCheck::OnceOnly, None, true);
+    block_on(async {
+        let mut store = Store::new(&mut flash);
+        assert_eq!(store.load::<AppConfig>().await.unwrap(), None);
+        store.save(&config).await.unwrap();
+        assert_eq!(store.load().await.unwrap(), Some(config));
+    });
 }

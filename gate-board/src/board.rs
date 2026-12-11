@@ -16,7 +16,7 @@
 //!   (J7) is leaf A, motor 2 (J8) leaf B; DIR1 is the direction relay's
 //!   rest contact, DIR2 its energized one, COM the motor's common wire.
 //! - P4..P7 SSR1..SSR4: MOC3063 + BTA12 triacs, 230 V on J9..J12. SSR1 is
-//!   the warning light, SSR2..SSR4 spare outputs switched over MQTT.
+//!   the warning light, SSR2..SSR4 spare outputs switched over the network.
 //!
 //! Input expander U5 (TCA9554, 0x20): P0..P7 = IN1..IN8 (J4, J5), each an
 //! optocoupler that pulls its pin low while current flows into the input
@@ -44,7 +44,7 @@ pub const M1_DIR: u8 = 1;
 pub const M2_PWR: u8 = 2;
 pub const M2_DIR: u8 = 3;
 pub const SSR1: u8 = 4;
-/// SSR2..SSR4, in `app_core::mqtt::Output::ALL` order.
+/// SSR2..SSR4, in [`gate_core::Output::ALL`] order.
 pub const SPARE_SSRS: [u8; 3] = [5, 6, 7];
 
 /// Input expander pins (IN1..IN8 = P0..P7).
@@ -57,7 +57,7 @@ pub const LIGHT_BARRIER2: u8 = 5; // IN6
 pub const BARRIER_BYPASS: u8 = 6; // IN7
 // IN8 (P7) is not used.
 
-/// What each input is (see `gate_core::InputBank`).
+/// What each input is (see [`gate_core::InputBank`]).
 pub const INPUT_KINDS: [InputKind; 8] = [
     InputKind::Edge,  // IN1 push button
     InputKind::Edge,  // IN2 radio remote
