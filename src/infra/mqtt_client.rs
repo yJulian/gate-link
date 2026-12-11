@@ -36,9 +36,6 @@ use mqtt_async_embedded::client::{MqttClient, MqttEvent, MqttOptions};
 use mqtt_async_embedded::packet::QoS;
 use mqtt_async_embedded::transport::MqttTransport;
 
-use openthread::OpenThread;
-
-use crate::infra::thread;
 use app_core::config::AppConfig;
 use app_core::mqtt::{COMMAND_TOPICS, MQTT_BUFFER_SIZE};
 
@@ -185,18 +182,7 @@ impl MqttTransport for TcpTransport<'_> {
     }
 }
 
-/// Who turns the configured broker host into an address.
-pub enum Resolver {
-    /// The DNS server from DHCP.
-    Dns,
-    /// The Thread border router.
-    Thread(OpenThread<'static>),
-}
-
-async fn resolve(stack: Stack<'_>, resolver: &Resolver, host: &str) -> Option<IpAddr> {
-    if let Resolver::Thread(ot) = resolver {
-        return thread::resolve(ot, host).await;
-    }
+async fn resolve(stack: Stack<'_>, host: &str) -> Option<IpAddr> {
     if let Ok(addr) = host.parse::<IpAddr>() {
         return Some(addr);
     }
@@ -211,9 +197,9 @@ async fn resolve(stack: Stack<'_>, resolver: &Resolver, host: &str) -> Option<Ip
 }
 
 #[embassy_executor::task]
-pub async fn task(stack: Stack<'static>, resolver: Resolver, cfg: AppConfig) {
+pub async fn task(stack: Stack<'static>, cfg: AppConfig) {
     loop {
-        let result = run_once(stack, &resolver, &cfg).await;
+        let result = run_once(stack, &cfg).await;
         IS_CONNECTED.store(false, Ordering::Relaxed);
         if let Err(err) = result {
             log::warn!("MQTT connection lost: {err}");
@@ -222,15 +208,11 @@ pub async fn task(stack: Stack<'static>, resolver: Resolver, cfg: AppConfig) {
     }
 }
 
-async fn run_once(
-    stack: Stack<'static>,
-    resolver: &Resolver,
-    cfg: &AppConfig,
-) -> Result<(), &'static str> {
-    // The network may be down or still reconnecting - just wait for it.
+async fn run_once(stack: Stack<'static>, cfg: &AppConfig) -> Result<(), &'static str> {
+    // Wi-Fi may be down or still reconnecting - just wait for it.
     stack.wait_config_up().await;
 
-    let ip = resolve(stack, resolver, &cfg.mqtt_host)
+    let ip = resolve(stack, &cfg.mqtt_host)
         .await
         .ok_or("could not resolve MQTT host")?;
 

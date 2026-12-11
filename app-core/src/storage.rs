@@ -1,6 +1,5 @@
 //! The flash records - [`AppConfig`], [`GateState`] and the learned
-//! [`LearnedTravelTimes`], and what OpenThread keeps
-//! ([`ThreadSettings`]) - all in one
+//! [`LearnedTravelTimes`] - kept in one
 //! `sequential-storage` log-structured map, so writes get wear-leveling and
 //! power-loss safety without logic of our own.
 //!
@@ -18,19 +17,13 @@ use embassy_time::Duration;
 use gate_core::TravelTimes;
 
 use crate::config::AppConfig;
-use crate::thread::ThreadSettings;
 
 const CONFIG_KEY: u8 = 1;
 const GATE_STATE_KEY: u8 = 2;
 const TRAVEL_TIMES_KEY: u8 = 3;
-const THREAD_SETTINGS_KEY: u8 = 4;
-
-/// The most OpenThread's settings may take in RAM (4 bytes more per entry
-/// than their data, which also covers their serialized form).
-pub const MAX_THREAD_SETTINGS_LEN: usize = 1024;
 
 /// Must fit the largest serialized record plus its key and item header.
-const DATA_BUFFER_LEN: usize = MAX_THREAD_SETTINGS_LEN + 32;
+const DATA_BUFFER_LEN: usize = 512;
 
 /// Gate position and wind-lock latch, persisted so a power loss doesn't lose
 /// track of where the leaves were or whether the wind lock was engaged.
@@ -109,13 +102,7 @@ impl<S: NorFlash> Store<S> {
         self.map.fetch_item(&mut self.buffer, &CONFIG_KEY).await
     }
 
-    /// A new config also forgets the Thread network joined before - first, so
-    /// that a power loss in between can't combine the two.
     pub async fn save_config(&mut self, config: &AppConfig) -> Result<(), Error<S::Error>> {
-        if !self.load_thread_settings().await?.0.is_empty() {
-            self.save_thread_settings(&ThreadSettings::default())
-                .await?;
-        }
         self.map
             .store_item(&mut self.buffer, &CONFIG_KEY, config)
             .await
@@ -150,24 +137,6 @@ impl<S: NorFlash> Store<S> {
             .await
     }
 
-    /// Empty if none were ever saved.
-    pub async fn load_thread_settings(&mut self) -> Result<ThreadSettings, Error<S::Error>> {
-        Ok(self
-            .map
-            .fetch_item(&mut self.buffer, &THREAD_SETTINGS_KEY)
-            .await?
-            .unwrap_or_default())
-    }
-
-    pub async fn save_thread_settings(
-        &mut self,
-        settings: &ThreadSettings,
-    ) -> Result<(), Error<S::Error>> {
-        self.map
-            .store_item(&mut self.buffer, &THREAD_SETTINGS_KEY, settings)
-            .await
-    }
-
     /// Hands the flash back, e.g. to simulate a reboot with a fresh `Store`.
     #[cfg(test)]
     fn into_flash(self) -> S {
@@ -176,12 +145,9 @@ impl<S: NorFlash> Store<S> {
 }
 
 impl<S: MultiwriteNorFlash> Store<S> {
-    /// Removes the config and the Thread settings (so the next boot provisions
-    /// again), keeping the gate state.
+    /// Removes the config (so the next boot provisions again), keeping the
+    /// gate state.
     pub async fn erase_config(&mut self) -> Result<(), Error<S::Error>> {
-        self.map
-            .remove_item(&mut self.buffer, &THREAD_SETTINGS_KEY)
-            .await?;
         self.map.remove_item(&mut self.buffer, &CONFIG_KEY).await
     }
 }

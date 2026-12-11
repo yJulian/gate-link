@@ -11,7 +11,6 @@
 
 use app_core::config::AppConfig;
 use app_core::storage::{GateState, LearnedTravelTimes, Store};
-use app_core::thread::ThreadSettings;
 use embassy_embedded_hal::adapter::BlockingAsync;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
@@ -132,27 +131,6 @@ pub async fn save_travel_times(
 ) -> Result<(), StorageError> {
     open(&mut partition(flash)?)?
         .save_travel_times(times)
-        .await?;
-    Ok(())
-}
-
-/// Loads what OpenThread saved, if anything (see `infra::thread`).
-pub async fn load_thread_settings(flash: &mut FlashStorage<'_>) -> ThreadSettings {
-    let load = async {
-        let mut partition = partition(flash)?;
-        Ok::<_, StorageError>(open(&mut partition)?.load_thread_settings().await?)
-    };
-    load.await
-        .inspect_err(|err| log::warn!("Reading Thread settings failed: {err:?}"))
-        .unwrap_or_default()
-}
-
-pub async fn save_thread_settings(
-    flash: &mut FlashStorage<'_>,
-    settings: &ThreadSettings,
-) -> Result<(), StorageError> {
-    open(&mut partition(flash)?)?
-        .save_thread_settings(settings)
         .await?;
     Ok(())
 }

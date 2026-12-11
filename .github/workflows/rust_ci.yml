@@ -86,8 +86,5 @@ jobs:
           # comes from it, but when it is down, `apt-get update` fails.
           sudo find /etc/apt/sources.list.d -type f -exec grep -q packages.microsoft.com {} \; -delete
           sudo apt-get update -qq && sudo apt-get install -y -qq mosquitto mosquitto-clients
-      # test_thread's firmware and network; run.sh then runs it with the rest.
-      - name: Build the Thread tests
-        run: emu/thread.sh --build-only
       - name: Run emulator tests
         run: emu/run.sh -v

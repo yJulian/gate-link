@@ -16,20 +16,6 @@ emu/run.sh -v test_gate.TestGate.test_open_position_survives_reset
 Needs `esp-emu`, `espflash`, Python 3.10+ with no packages, and for
 `test_network` `mosquitto` + `mosquitto-clients` (skipped without them).
 
-```sh
-emu/thread.sh         # test_thread: the firmware on a simulated Thread network
-```
-
-`thread.sh` also needs `cmake` and a C++ compiler, once: it builds
-OpenThread's own CLI node for the host, which plays leader, border router
-and broker (`thread_net.py`). The emulator has no 802.15.4 registers, only a
-[replacement for ESP-IDF's C driver](https://github.com/espressif/esp-emulator/blob/main/docs/guides/THREAD.md),
-so this is a build of its own with `src/infra/emu_radio.rs` as the radio
-(`--features emu-radio`; useless on a chip). Joining, the address from the
-border router, NAT64, TCP, MQTT, and rejoining after a reset are covered;
-the real radio driver, DNS and a real border router aren't. After
-`thread.sh --build-only`, `run.sh` runs these tests, too.
-
 ## Trying it by hand
 
 ```sh

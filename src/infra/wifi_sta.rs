@@ -6,6 +6,8 @@ use embassy_time::{Duration, Timer};
 use esp_radio::wifi::sta::StationConfig;
 use esp_radio::wifi::{self, AuthenticationMethodConfig, WifiController, WifiError};
 
+use app_core::config::AppConfig;
+
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
 /// Puts the Wi-Fi radio into station mode using the persisted SSID/password.
@@ -13,18 +15,14 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 /// Only open and WPA2-Personal networks are supported (the common case for a
 /// provisioning form with a single password field); WPA3-only, WEP, and enterprise
 /// networks aren't.
-pub fn configure(
-    controller: &mut WifiController<'_>,
-    ssid: &str,
-    password: &str,
-) -> Result<(), WifiError> {
-    let authentication = if password.is_empty() {
+pub fn configure(controller: &mut WifiController<'_>, cfg: &AppConfig) -> Result<(), WifiError> {
+    let authentication = if cfg.wifi_password.is_empty() {
         AuthenticationMethodConfig::Open
     } else {
-        AuthenticationMethodConfig::Wpa2Personal(password.try_into()?)
+        AuthenticationMethodConfig::Wpa2Personal(cfg.wifi_password.as_str().try_into()?)
     };
     let station_config = StationConfig::default()
-        .with_ssid(ssid.try_into()?)
+        .with_ssid(cfg.wifi_ssid.as_str().try_into()?)
         .with_authentication(authentication);
 
     controller.set_config(&wifi::Config::Station(station_config))

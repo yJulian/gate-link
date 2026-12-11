@@ -214,12 +214,10 @@ class TestGate(GateTestCase):
         self.assertEqual(emu.physical_on(), ["A_PWR", "B_PWR"])
         self.assertTrue(emu.levels[A_OPEN] and emu.levels[B_OPEN])
         emu.reset()
-        # Nearly all of this is the bootloader, which checks the whole image
-        # first: every 100 KiB of firmware cost some 8 ms (here about 100 ms).
-        emu.run(150)
+        emu.run(100)
         self.assertEqual(emu.physical_on(), [])
         off = [e.t_ms for e in emu.physical_edges(0) if not e.level]
-        self.assertTrue(off and max(off) < 150, f"relays released only at {off} ms after the reset")
+        self.assertTrue(off and max(off) < 100, f"relays released only at {off} ms after the reset")
 
     def test_spare_outputs_stay_off(self):
         emu = self.emu

@@ -5,12 +5,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 
 Firmware for the gate-link board (`pcb/`, a git submodule with the KiCad
-project: ESP32-C6-WROOM-1, two TCA9554 I2C expanders for relays/triacs and
+project: ESP32-C3-WROOM-02, two TCA9554 I2C expanders for relays/triacs and
 opto inputs, ACS724 motor current sensors) that drives a two-leaf
 sliding/swing gate (two 230 V motors, each on a power + direction relay)
 and exposes it to Home Assistant over MQTT (with HA MQTT Discovery).
 `no_std` Rust on Embassy (async executor via `esp-rtos`), targeting
-`riscv32imac-unknown-none-elf`.
+`riscv32imc-unknown-none-elf`.
 
 ## Build / lint / flash
 
@@ -35,7 +35,6 @@ cargo clippy --all-features --workspace -- -D warnings   # CI: warnings are hard
 cargo test-core                    # CI: host unit tests of the three crates above (alias, see below)
 cargo run                          # builds + flashes + monitors via espflash (see .cargo/config.toml runner)
 emu/run.sh                         # builds the real image and runs it in esp-emu (>= 1.3.0), see below
-emu/thread.sh                      # the firmware on a simulated Thread network (needs cmake + g++)
 emu/play.sh [--mqtt]               # the same image interactively: web page on http://127.0.0.1:8765
 ```
 
@@ -58,7 +57,7 @@ its test in `gate-core`; add an emu test when the wiring (`main.rs`, `board.rs`)
 hardware path or the network path matters. See `emu/README.md`.
 
 `cargo test-core` is an alias in `.cargo/config.toml`: plain `cargo test`
-doesn't work because the default target is the ESP32-C6 and the global `build-std`
+doesn't work because the default target is the ESP32-C3 and the global `build-std`
 can only be extended (not cleared) from the CLI, so the alias builds for
 `host-tuple` and adds `std`/`test` to `build-std`. Gate tests run on a simulated
 clock (embassy-time `mock-driver`) via the harness in `gate-core/src/sim.rs`:
@@ -76,7 +75,7 @@ tested against a scripted transport that splits and merges packets like TCP.
 The toolchain is pinned via `rust-toolchain.toml` to the `esp` channel
 (installed with [`espup`](https://github.com/esp-rs/espup); a nightly is
 needed for `impl_trait_in_assoc_type`, and it builds RISC-V via
-`build-std` too), and the target (`riscv32imac-unknown-none-elf`) plus
+`build-std` too), and the target (`riscv32imc-unknown-none-elf`) plus
 `build-std` are set in `.cargo/config.toml` —
 `cargo build` with no `--target` already does the right thing. CI
 (`.github/workflows/rust_ci.yml`) runs build/fmt/clippy/test-core on
@@ -89,7 +88,7 @@ Three-layer split, enforced by module docs (`src/app/mod.rs`,
 `src/infra/mod.rs`) — keep new code on the correct side of it:
 
 - **`infra/`** — talks to the outside world, knows nothing about gate
-  semantics: Wi-Fi (AP + station), Thread, the provisioning HTTP server, DHCP server
+  semantics: Wi-Fi (AP + station), the provisioning HTTP server, DHCP server
   (AP mode only), flash storage, and the MQTT transport.
 - **`app/`** — what the device does with the MQTT connection `infra` provides:
   the central inbound message handler and HA discovery config publishing.
@@ -127,12 +126,11 @@ every Embassy task.
    current sampling — **before and independent of any networking**. Local
    control (buttons, radio, wind guard, light barriers) must never depend
    on Wi-Fi/MQTT, and also runs in provisioning mode.
-4. No config → `run_provisioning_mode`: bring up a Wi-Fi AP +
+4. No config (or blank SSID) → `run_provisioning_mode`: bring up a Wi-Fi AP +
    DHCP server + `picoserve` HTTP form (`infra::provisioning_http`), wait for
    a submitted config, save it, then `esp_hal::system::software_reset()` to
    reboot into station mode.
-5. `Network::Thread` in the config → `run_thread_mode` (below).
-6. `Network::Wifi` → `run_station_mode`: configure the station, bring up
+5. Config present → `run_station_mode`: configure the station, bring up
    `embassy-net`, spawn `wifi_sta::connection_task` (connects and reconnects
    forever), the MQTT client task, the MQTT handler and HA discovery. Nothing
    here is awaited by local control; failures are logged, never `expect`ed.
@@ -143,34 +141,6 @@ end-stop overrun, reverse pause, relay settle time, which direction the
 direction relay selects) lives in `physical::gate_config` as compile-time
 constants. The panic
 handler reboots the chip rather than hanging.
-
-### Thread (`infra::thread`, `app_core::thread`)
-
-The alternative to Wi-Fi, picked by `AppConfig::network` at boot. OpenThread
-(`openthread` crate, prebuilt C library for this target: other cargo features
-than the default ones make it build from source with CMake/clang) runs on
-the C6's 802.15.4 radio as a non-sleepy end device; its IPv6 packets go
-through an `embassy-net` device, so `mqtt_client` is the same on both - only
-resolving the broker (`mqtt_client::Resolver`) differs: IPv4 over NAT64, names
-over the border router's DNS.
-
-- **Wi-Fi and Thread never run in the same boot.** esp-radio refuses to be
-  built with both; its private feature `__docs_build` (Cargo.toml, exact
-  version pin) skips that check. Switching always takes a reset.
-- OpenThread wants a secure RNG, but the chip's needs ADC1, which the
-  current sensors own: `thread::seeded_rng` seeds a ChaCha20 from it before
-  the ADC is handed over.
-- OpenThread's settings (dataset, frame counters) live in RAM and are
-  written to flash record 4 when they change; saving a new config or
-  erasing it clears them.
-- `address_task` gives `embassy-net` the address from the border router's
-  prefix, and link up/down.
-- esp-emu doesn't model the 802.15.4 registers. The cargo feature
-  `emu-radio` (`infra::emu_radio`) swaps the radio for the emulator's;
-  **never flash that build**. `emu/thread.sh` builds it (own target
-  directory) and OpenThread's host node, and runs `emu/test_thread.py`.
-
-The C6's LP core is deliberately unused (README: "The C6's second core").
 
 ### MQTT: transport vs. meaning
 
@@ -320,8 +290,7 @@ while current flows (the optocoupler pulls the pin low).
 
 ### Flash storage (`infra::storage`)
 
-Independent key-value entries (`AppConfig`, `GateState`, `LearnedTravelTimes`,
-`ThreadSettings`) written into
+Two independent key-value entries (`AppConfig` and `GateState`) written into
 the dedicated `app_cfg` data partition (see `partitions.csv`) via
 `sequential-storage`'s log-structured map — chosen over raw flash writes so
 this gets wear-leveling and power-loss safety for free. The record format is
