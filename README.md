@@ -1,8 +1,13 @@
 # Gate Link
 
-Firmware for the gate-link board (ESP32-C3, `pcb/`): a two-leaf gate controller, exposed to [Home Assistant](https://www.home-assistant.io/) over MQTT with [MQTT Discovery](https://www.home-assistant.io/integrations/mqtt/#mqtt-discovery). No manual YAML entity setup needed.
+Firmware for the gate-link board (ESP32-C6, `pcb/`): a two-leaf gate controller for [Home Assistant](https://www.home-assistant.io/), in two versions:
 
-`no_std` Rust on the [Embassy](https://embassy.dev/) async executor (via `esp-rtos`), targeting `riscv32imc-unknown-none-elf`.
+- **MQTT** (this directory): over Wi-Fi, with [MQTT Discovery](https://www.home-assistant.io/integrations/mqtt/#mqtt-discovery). No manual YAML entity setup needed.
+- **Matter** (`matter/`): a Matter device over **Wi-Fi or Thread**, added with the pairing code like any other Matter device. No broker needed. See [Matter](#matter).
+
+Both do the same at the gate itself, with the same code (`gate-board`, `gate-core`).
+
+`no_std` Rust on the [Embassy](https://embassy.dev/) async executor (via `esp-rtos`), targeting `riscv32imac-unknown-none-elf`.
 
 ## Features
 
@@ -31,10 +36,10 @@ Firmware for the gate-link board (ESP32-C3, `pcb/`): a two-leaf gate controller,
 
 The board is the gate-link PCB in `pcb/` (a git submodule; KiCad project in
 `pcb/boards/gate-link/`). Which expander pin is what is in
-`src/physical/board.rs`; leaf timing and the motor wiring in
-`src/physical/gate_config.rs`.
+`gate-board/src/board.rs`; leaf timing and the motor wiring in
+`gate-board/src/gate_config.rs`.
 
-ESP32-C3-WROOM-02:
+ESP32-C6-WROOM-1 (N4, 4 MB flash):
 
 | Signal                                 | GPIO |
 |----------------------------------------|------|
@@ -42,7 +47,7 @@ ESP32-C3-WROOM-02:
 | Input expander interrupt (`INT_IN`)    | 3    |
 | Motor 1 / 2 current (`M1/M2_ISENSE_ADC`, ADC1) | 0 / 1 |
 | BOOT button (SW2, config reset)        | 9    |
-| USB (log, flashing)                    | 18 / 19 |
+| USB (log, flashing)                    | 12 / 13 |
 
 Output expander U14 (TCA9554, I2C address 0x21) - relays and triacs:
 
@@ -103,7 +108,7 @@ last 20 % of the travel a trip is the end stop: the leaf stops and its
 position is set to that end. Before that, it is an obstacle: both leaves
 stop, then back off for up to 2 s, in the order that undoes the movement
 (not while the wind lock holds the gate open). All thresholds are in
-`src/physical/gate_config.rs` (`CURRENT_LIMITS`; `None` turns it off).
+`gate-board/src/gate_config.rs` (`CURRENT_LIMITS`; `None` turns it off).
 
 The two leaves may differ in length and speed, and so may opening and
 closing: each leaf and direction is handled on its own. Their real travel
@@ -128,7 +133,7 @@ noise must stay well below that.
 The toolchain is pinned via `rust-toolchain.toml` to the `esp` channel,
 installed with [`espup`](https://github.com/esp-rs/espup) (its nightly
 compiler is what the code needs; it builds RISC-V too). The target
-(`riscv32imc-unknown-none-elf`) and `build-std` are already configured in
+(`riscv32imac-unknown-none-elf`) and `build-std` are already configured in
 `.cargo/config.toml`, so no extra flags are needed:
 
 ```sh
@@ -140,6 +145,21 @@ emu/run.sh                         # the built image in esp-emu (see emu/README.
 emu/play.sh                        # ... interactively, with a web page to work the inputs by hand
 cargo run                          # builds, flashes and opens a serial monitor via espflash
 ```
+
+The Matter firmware is a cargo workspace of its own:
+
+```sh
+cd matter
+cargo build --release
+cargo test-matter                  # host unit tests of matter-core
+cargo run --release                # build, flash, serial monitor
+emu/matter.sh                      # (from the top) in esp-emu, added by a real Matter controller
+emu/matter_thread.sh               # ... on a simulated Thread network
+```
+
+Both use the same partition table (`partitions.csv`). Flashing one over the
+other keeps the gate's position and learned travel times; the MQTT
+settings and the Matter pairing are each only read by their own firmware.
 
 ## First boot / provisioning
 
@@ -171,3 +191,57 @@ configs for these entities:
 
 No manual entity configuration in Home Assistant is required — they appear
 automatically once the device connects.
+
+## Matter
+
+The firmware in `matter/` makes the gate a Matter device. Home Assistant
+adds it with its Matter integration, other Matter controllers too. The gate
+itself is a Closure (Matter 1.5): a controller that doesn't know that device
+type yet still shows the switches and sensors, but not the gate.
+
+### Adding it
+
+1. Flash it and open the serial log (`cargo run --release` in `matter/`).
+   On every boot while it's in no Matter network, it prints its **pairing
+   code** and QR code (`PairingCode: [....-...-....]`). The code is made up
+   on the very first boot and kept: note it, it's the device's label.
+2. Choose the network: it asks for **Wi-Fi** first. One short press on
+   **BOOT** (SW2) switches to **Thread** (and another back); it reboots and
+   says on the log which one it's asking for.
+3. In Home Assistant: Settings → Devices & services → Add → Matter, and
+   the pairing code. The phone app does Bluetooth and hands over the Wi-Fi
+   credentials or the Thread network (Thread needs a border router, e.g.
+   Home Assistant's OpenThread Border Router or a Matter hub).
+4. Home Assistant shows an "Uncertified device" warning: it uses the
+   test attestation certificates every self-built Matter device uses.
+   Confirm it.
+
+To take it out of its network(s): hold **BOOT** for 5 s while it boots. Its
+Matter settings are erased; position, travel times and its pairing code
+stay.
+
+### What it shows
+
+| Matter endpoint                     | Home Assistant           | Notes                                          |
+|-------------------------------------|--------------------------|------------------------------------------------|
+| 1: Closure (ClosureControl)         | Cover, device class gate | open / close / stop; position: closed, open, partially open |
+| 2–4: "Output 2/3/4" (OnOff)         | Switch                   | spare triac outputs SSR2–SSR4; off after a reboot |
+| 5: "Light Barrier Bypass" (OnOff)   | Switch                   | ignore the light barriers for the next movement |
+| 6: "Wind Lock" (OnOff)              | Switch                   | on while locked; off releases it; can't be switched on |
+| 7/8: "Motor Leaf A/B" (Electrical Power Measurement) | Current sensor (A) | while a motor runs, 0 when both stop |
+
+A light barrier or an obstacle that stops the gate is reported as the
+closure's error (blocked by sensor / physically blocked) until the next
+movement; while the wind lock holds the gate open, it refuses open/close.
+
+### Limits
+
+- The Closure device type is new (Matter 1.5); Home Assistant shows it as a
+  cover. The endpoints are not certification-complete (no Identify, Groups
+  or Scenes), and the electrical measurement's power reads "unknown".
+- Wi-Fi, Thread and Bluetooth in one image is a combination esp-radio
+  doesn't officially support (`__docs_build` feature, exact version pin),
+  and `rs-matter-embassy` is used at a fixed git revision.
+- Tested in esp-emu with matter.js as the controller, over Wi-Fi and over a
+  simulated Thread network with OpenThread's own node as border router —
+  not yet on the board, with Home Assistant or a real border router.

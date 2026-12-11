@@ -18,6 +18,9 @@
 
 extern crate alloc;
 
+#[cfg(feature = "emu-radio")]
+mod emu_radio;
+
 use alloc::boxed::Box;
 use core::convert::Infallible;
 use core::pin::pin;
@@ -53,8 +56,12 @@ use rs_matter_embassy::stack::MatterStack;
 use rs_matter_embassy::stack::any::AnyNetDriver;
 use rs_matter_embassy::stack::eth::NoEthernet;
 use rs_matter_embassy::stack::wireless::BTP_BUMP_SIZE;
+#[cfg(not(feature = "emu-radio"))]
+use rs_matter_embassy::wireless::EmbassyThread;
+#[cfg(feature = "emu-radio")]
+use rs_matter_embassy::wireless::OtThreadRunner;
 use rs_matter_embassy::wireless::esp::{EspThreadRadio, EspWifiRadio};
-use rs_matter_embassy::wireless::{EmbassyAnyNetwork, EmbassyThread, EmbassyWifi, select_net_type};
+use rs_matter_embassy::wireless::{EmbassyAnyNetwork, EmbassyWifi, select_net_type};
 use tinyrlibc as _;
 
 esp_bootloader_esp_idf::esp_app_desc!();
@@ -166,6 +173,7 @@ async fn main(spawner: Spawner) -> ! {
 
 struct Radios {
     wifi: WIFI<'static>,
+    #[cfg_attr(feature = "emu-radio", expect(dead_code))]
     ieee802154: IEEE802154<'static>,
     bt: BT<'static>,
 }
@@ -266,19 +274,31 @@ async fn run_matter(
 
     let kv = stack.matter().kv(store);
     let driver: AnyNetDriver<NoEthernet, _, _> = match network {
-        NetworkType::Thread => AnyNetDriver::Thread(EmbassyThread::wrap(
-            EspThreadRadio::new(radios.ieee802154, radios.bt),
-            crypto.rand()?,
-            EspThreadRadio::ieee_eui64(),
-            &kv,
-            stack
+        NetworkType::Thread => {
+            let ot = stack
                 .context()
                 .net_context()
                 .ot()
-                .ok_or(MatterError::Stopped)?,
-            stack.context().ble_context(),
-            true,
-        )),
+                .ok_or(MatterError::Stopped)?;
+            let (rand, ble) = (crypto.rand()?, stack.context().ble_context());
+            let eui64 = EspThreadRadio::ieee_eui64();
+            #[cfg(not(feature = "emu-radio"))]
+            let thread = EmbassyThread::wrap(
+                EspThreadRadio::new(radios.ieee802154, radios.bt),
+                rand,
+                eui64,
+                &kv,
+                ot,
+                ble,
+                true,
+            );
+            #[cfg(feature = "emu-radio")]
+            let thread = emu_radio::EmuThread {
+                runner: OtThreadRunner::new(rand, eui64, &kv, ot, ble, true),
+                bt: radios.bt,
+            };
+            AnyNetDriver::Thread(thread)
+        }
         _ => AnyNetDriver::Wifi(EmbassyWifi::wrap(
             EspWifiRadio::new(radios.wifi, radios.bt),
             mk_static!(StaticPool, StaticPool::new()),
@@ -292,7 +312,13 @@ async fn run_matter(
             stack.context().ble_context(),
         )),
     };
-    pin!(stack.run(driver, &crypto, (node::node(network), handler), &kv, ())).await?;
+    let handler = (node::node(network), handler);
+    // Bluetooth stops before the network starts: the emulator can't do both
+    // at once.
+    #[cfg(feature = "emu-radio")]
+    pin!(stack.run_no_coex(driver, &crypto, handler, &kv, ())).await?;
+    #[cfg(not(feature = "emu-radio"))]
+    pin!(stack.run(driver, &crypto, handler, &kv, ())).await?;
     Err(MatterError::Stopped)
 }
 

@@ -16,6 +16,42 @@ emu/run.sh -v test_gate.TestGate.test_open_position_survives_reset
 Needs `esp-emu`, `espflash`, Python 3.10+ with no packages, and for
 `test_network` `mosquitto` + `mosquitto-clients` (skipped without them).
 
+## The Matter firmware
+
+```sh
+emu/matter.sh          # test_matter: commissioned over Bluetooth, controlled over Wi-Fi (~7 min)
+emu/matter_thread.sh   # test_matter_thread: the same over a simulated Thread network
+```
+
+`matter.sh` builds `matter/` and installs, below `target/emu` and
+`emu/matter/node_modules`, what these need besides esp-emu: Node.js
+(22.13 or newer) with [matter.js](https://github.com/matter-js/matter.js) as the
+controller (`matter/controller.mjs`) and Python's
+[Bumble](https://github.com/google/bumble) as the Bluetooth link between
+it and the emulator's (`matter_controller.py`). The controller does what Home
+Assistant's does: it finds the device's Bluetooth advertisement, sets up
+the PASE session with the pairing code from the log, checks the (test)
+attestation, hands over the Wi-Fi credentials or the Thread dataset, finds
+the device on the network by mDNS and talks CASE to it from then on. The
+tests check the node's endpoints, open/close/stop and the reported state,
+light barrier errors, the switches, the wind lock, motor currents, a power
+cut (back in the network on its own) and the factory reset, the BOOT
+button's network choice, and that inputs are read at once while the
+device is being added.
+
+`matter_thread.sh` also needs `cmake` and a C++ compiler, once: it builds
+OpenThread's own CLI node for the host (`thread_net.py`), which is leader,
+SRP server and border router: `UdpRelay` carries the controller's UDP
+through it (its CLI is built to print received UDP as hex) and `Announcer`
+announces the device's SRP registration by mDNS, as a real border router
+advertises it. The emulator has no 802.15.4 registers, only a
+[replacement for ESP-IDF's C driver](https://github.com/espressif/esp-emulator/blob/main/docs/guides/THREAD.md),
+so this is a build of its own with `matter/src/emu_radio.rs` as the radio
+(`--features emu-radio`; useless on a chip), which also commissions without
+concurrent Bluetooth: the emulator hangs when it has to deliver Bluetooth
+and 802.15.4 at the same time. Once the device's receiver is on for good,
+the emulator runs it at a few per cent of real time, so that test is short.
+
 ## Trying it by hand
 
 ```sh
@@ -57,7 +93,7 @@ can show.
 `test_gate.py` boots a blank image, i.e. in provisioning mode, so local
 control is shown to work without Wi-Fi/MQTT. It covers:
 
-- the board wiring in `src/physical/board.rs`: which expander pin is which
+- the board wiring in `gate-board/src/board.rs`: which expander pin is which
   input, relay and triac, and input polarity, through the real I2C driver
 - the input expander's interrupt waking the input task, and debouncing on
   real reads (5 × 10 ms samples); a 30 ms spike is not a press

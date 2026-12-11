@@ -39,17 +39,23 @@ BLOCKED_BY_SENSOR = 1
 TRAVEL_S = (RUN_MS + LEAF_DELAY_MS + OVERRUN_MS) / 1000 + 2
 
 
-@unittest.skipUnless(os.path.exists(IMAGE) and not missing(), f"run emu/matter.sh ({missing()})")
-class TestMatter(GateTestCase):
-    def boot(self, **kwargs):
+class MatterTestCase(GateTestCase):
+    """The firmware `IMAGE` next to a controller, and what one does with it."""
+
+    IMAGE, ELF = IMAGE, ELF
+
+    def boot(self, *extra_args: str):
         hci = free_port()
         self.matter = MatterController(hci)
         self.addCleanup(self.matter.close)
-        self.start(IMAGE, net_options=("mdns-nat=yes",), extra_args=(
-            "--elf", ELF, "--ble-hci", f"tcp:127.0.0.1:{hci}"), **kwargs)
+        self.start(self.IMAGE, net_options=("mdns-nat=yes",), extra_args=(
+            "--elf", self.ELF, "--ble-hci", f"tcp:127.0.0.1:{hci}", *extra_args))
         self.world = MotorWorld(self.emu, LeafModel(A_OPEN, A_CLOSE, 0, RUN_MS), LeafModel(B_OPEN, B_CLOSE, 1, RUN_MS))
 
     def wait(self, condition, seconds: float, what: str):
+        """Until `condition`, for at most `seconds` of the chip's time, which
+        runs no faster than real time (and slower if the emulator can't keep
+        up)."""
         if not run_until(self.emu, condition, seconds):
             log = [line for line in self.emu.log() if "BUMP" not in line and "██" not in line]
             self.fail(f"{what}\n" + "\n".join(log[-40:]) + "\n" + self.matter.log())
@@ -88,8 +94,9 @@ class TestMatter(GateTestCase):
             return state["mainState"] == STOPPED and state["overallCurrentState"]["position"] == position
         self.wait(seen, TRAVEL_S, f"never stopped at {position}")
 
-    # -- tests
 
+@unittest.skipUnless(os.path.exists(IMAGE) and not missing(), f"run emu/matter.sh ({missing()})")
+class TestMatter(MatterTestCase):
     def test_the_gate_works_before_it_is_added_to_anything(self):
         self.boot()
         self.emu.press(PUSH_BUTTON)
@@ -146,7 +153,7 @@ class TestMatter(GateTestCase):
         self.wait_stopped_at(FULLY_OPENED)
 
     def test_a_light_barrier_works_at_once_while_it_is_added(self):
-        """The cryptography of that computes for long stretches at a time."""
+        # Adding it computes cryptography for long stretches at a time.
         self.boot()
         emu = self.emu
         self.wait(lambda: self.matter.advertising, 10, "no Bluetooth advertising")

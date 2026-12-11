@@ -10,6 +10,11 @@ description  = "The gate-link firmware that speaks Matter, over Wi-Fi or Thread"
 [workspace]
 members = ["core"]
 
+[features]
+# For the emulator, never for a chip: OpenThread over the emulator's 802.15.4
+# driver instead of the radio (see src/emu_radio.rs and emu/matter-thread.sh).
+emu-radio = ["dep:esp-radio-rtos-driver", "dep:openthread"]
+
 [dependencies]
 gate-board  = { path = "../gate-board" }
 gate-core   = { path = "../gate-core" }
@@ -48,6 +53,9 @@ rs-matter-embassy = { git = "https://github.com/sysgrok/rs-matter-embassy", rev 
   "rustcrypto",
   "trouble",
 ] }
+# Only for `emu-radio`.
+esp-radio-rtos-driver = { version = "0.4", optional = true }
+openthread            = { version = "0.5", default-features = false, optional = true }
 openthread-driver-esp = { version = "0.1", features = ["esp32c6"] }
 # C library functions OpenThread is linked against.
 tinyrlibc       = { version = "0.5", default-features = false, features = ["memchr", "strtoul", "utoa"] }

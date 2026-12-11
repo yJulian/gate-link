@@ -15,7 +15,6 @@ env:
 
 jobs:
   rust-checks:
-    name: Rust Checks
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -30,6 +29,16 @@ jobs:
           # Host-side unit tests of gate-core (alias in .cargo/config.toml)
           - command: test-core
             args: ""
+        # The root workspace (the MQTT firmware), and matter/ (the Matter
+        # firmware, a workspace of its own).
+        dir: [".", "matter"]
+        exclude:
+          - dir: matter
+            action: { command: test-core, args: "" }
+        include:
+          - dir: matter
+            action: { command: test-matter, args: "" }
+    name: Rust Checks (${{ matrix.dir }}, ${{ matrix.action.command }})
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -43,11 +52,15 @@ jobs:
           ldproxy: false
       - name: Enable caching
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ matrix.dir }}
       - name: Run command
+        working-directory: ${{ matrix.dir }}
         run: cargo ${{ matrix.action.command }} ${{ matrix.action.args }}
 
-  # The built firmware image in esp-emu: GPIO-level gate scenarios, and
-  # provisioning + MQTT against a local mosquitto (emu/README.md).
+  # The built firmware images in esp-emu: GPIO-level gate scenarios,
+  # provisioning + MQTT against a local mosquitto, and the Matter firmware
+  # with a Matter controller over Wi-Fi and Thread (emu/README.md).
   emulator-tests:
     name: Emulator Tests
     runs-on: ubuntu-latest
@@ -70,6 +83,10 @@ jobs:
           ldproxy: false
       - name: Enable caching
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            matter
       - name: Install esp-emu, espflash and mosquitto
         run: |
           set -euo pipefail
@@ -88,3 +105,12 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq mosquitto mosquitto-clients
       - name: Run emulator tests
         run: emu/run.sh -v
+      # The Matter firmware, added by matter.js over the emulated Bluetooth.
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Run Matter emulator tests (Wi-Fi)
+        run: emu/matter.sh -v
+      - name: Run Matter emulator tests (Thread)
+        run: emu/matter_thread.sh -v
