@@ -6,6 +6,7 @@ use embassy_futures::block_on;
 use sequential_storage::mock_flash::{MockFlashBase, WriteCountCheck};
 
 use super::*;
+use crate::config::Network;
 
 /// Same geometry as the ESP32's `app_cfg` partition: 4-byte words, 4 KiB
 /// erase pages, 64 KiB.
@@ -16,8 +17,10 @@ type SmallFlash = MockFlashBase<4, 4, 256>;
 
 fn config() -> AppConfig {
     AppConfig {
-        wifi_ssid: "Home".into(),
-        wifi_password: "wifi-secret".into(),
+        network: Network::Wifi {
+            ssid: "Home".into(),
+            password: "wifi-secret".into(),
+        },
         mqtt_host: "192.168.1.10".into(),
         mqtt_port: 1883,
         mqtt_username: Some("ha".into()),
@@ -26,10 +29,11 @@ fn config() -> AppConfig {
 }
 
 fn largest_config() -> AppConfig {
-    use crate::config::{MAX_CRED_LEN, MAX_HOST_LEN, MAX_PSK_LEN, MAX_SSID_LEN};
+    use crate::config::{MAX_CRED_LEN, MAX_HOST_LEN};
     AppConfig {
-        wifi_ssid: "s".repeat(MAX_SSID_LEN),
-        wifi_password: "p".repeat(MAX_PSK_LEN),
+        network: Network::Thread {
+            dataset: vec![0xff; crate::thread::MAX_DATASET_LEN],
+        },
         mqtt_host: "h".repeat(MAX_HOST_LEN),
         mqtt_port: u16::MAX,
         mqtt_username: Some("u".repeat(MAX_CRED_LEN)),
@@ -292,4 +296,73 @@ fn power_loss_while_saving_travel_times_never_loses_or_corrupts_data() {
         cut += 7;
     }
     assert!(cut > 1000, "the run should write more than a few pages");
+}
+
+fn thread_settings() -> ThreadSettings {
+    ThreadSettings(vec![(1, vec![0xff; 254]), (3, vec![7; 40]), (4, vec![])])
+}
+
+#[test]
+fn thread_settings_survive_a_reboot_but_not_a_new_config() {
+    let mut flash = partition();
+    block_on(async {
+        let mut store = Store::new(&mut flash);
+        assert_eq!(
+            store.load_thread_settings().await.unwrap(),
+            ThreadSettings::default()
+        );
+        store.save_config(&config()).await.unwrap();
+        store
+            .save_thread_settings(&thread_settings())
+            .await
+            .unwrap();
+    });
+    block_on(async {
+        let mut store = Store::new(&mut flash);
+        assert_eq!(
+            store.load_thread_settings().await.unwrap(),
+            thread_settings()
+        );
+        // Another network: nothing of the old one may be left.
+        store.save_config(&largest_config()).await.unwrap();
+        assert_eq!(
+            store.load_thread_settings().await.unwrap(),
+            ThreadSettings::default()
+        );
+    });
+}
+
+#[test]
+fn erasing_the_config_erases_the_thread_settings() {
+    let flash = MockFlashBase::<16, 4, 1024>::new(WriteCountCheck::Twice, None, true);
+    block_on(async {
+        let mut store = Store::new(flash);
+        store.save_config(&largest_config()).await.unwrap();
+        store
+            .save_thread_settings(&thread_settings())
+            .await
+            .unwrap();
+        store.erase_config().await.unwrap();
+        assert_eq!(store.load_config().await.unwrap(), None);
+        assert_eq!(
+            store.load_thread_settings().await.unwrap(),
+            ThreadSettings::default()
+        );
+    });
+}
+
+#[test]
+fn the_largest_thread_settings_fit() {
+    // What fills OpenThread's RAM buffer (4 bytes of header per entry), in
+    // one big or many small entries.
+    for len in [0, 1, 12, 252, 1020] {
+        let count = MAX_THREAD_SETTINGS_LEN / (len + 4);
+        let settings = ThreadSettings(vec![(u16::MAX, vec![0xff; len]); count]);
+        let mut flash = partition();
+        block_on(async {
+            let mut store = Store::new(&mut flash);
+            store.save_thread_settings(&settings).await.unwrap();
+            assert_eq!(store.load_thread_settings().await.unwrap(), settings);
+        });
+    }
 }

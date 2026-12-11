@@ -7,15 +7,16 @@
 )]
 #![deny(clippy::large_stack_frames)]
 
-use app_core::config::AppConfig;
+use app_core::config::{AppConfig, Network};
 use embassy_executor::Spawner;
-use embassy_net::StackResources;
+use embassy_net::{Stack, StackResources};
 use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Timer};
 use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcConfig, Attenuation};
 use esp_hal::clock::CpuClock;
 use esp_hal::gpio::{AnyPin, Input, InputConfig, Pin, Pull};
 use esp_hal::i2c::master::{Config as I2cConfig, I2c, SoftwareTimeout};
+use esp_hal::peripherals::{IEEE802154, WIFI};
 use esp_hal::time::Rate;
 use esp_hal::timer::timg::TimerGroup;
 use esp_radio::wifi::{Interface, WifiController};
@@ -23,13 +24,15 @@ use esp_storage::FlashStorage;
 use gate_core::PowerDirection;
 use log::{error, info};
 use mqtt_gate::app::{discovery, mqtt_handler};
+use mqtt_gate::infra::mqtt_client::Resolver;
 use mqtt_gate::infra::storage::SharedFlash;
 use mqtt_gate::infra::{
-    dhcp_server, mqtt_client, provisioning_http, reset_button, storage, wifi_ap, wifi_sta,
+    dhcp_server, mqtt_client, provisioning_http, reset_button, storage, thread, wifi_ap, wifi_sta,
 };
 use mqtt_gate::mk_static;
 use mqtt_gate::physical::{self, board, gate_config};
 use picoserve::AppBuilder as _;
+use rand_chacha::ChaCha20Rng;
 
 #[panic_handler]
 fn panic(panic_info: &core::panic::PanicInfo) -> ! {
@@ -78,7 +81,7 @@ async fn main(spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
 
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
-    let peripherals = esp_hal::init(config);
+    let mut peripherals = esp_hal::init(config);
 
     // --- The gate-link board's wiring: see `physical::board`. Timing (run
     // times, per-leaf initial delays) lives in `physical::gate_config`. ---
@@ -159,6 +162,16 @@ async fn main(spawner: Spawner) -> ! {
     let input_interrupt = Input::new(peripherals.GPIO3, InputConfig::default());
     spawner.spawn(physical::inputs::task(input_interrupt).unwrap());
 
+    // Before the ADC goes to the current sensors (see `seeded_rng`).
+    let thread_rng = matches!(
+        app_config,
+        Some(AppConfig {
+            network: Network::Thread { .. },
+            ..
+        })
+    )
+    .then(|| thread::seeded_rng(peripherals.RNG, peripherals.ADC1.reborrow()));
+
     // Motor current sensors on ADC1 (11 dB: 0..~2.5 V, curve-calibrated to mV).
     let mut adc_config = AdcConfig::new();
     let sensor_a =
@@ -168,32 +181,68 @@ async fn main(spawner: Spawner) -> ! {
     let adc = Adc::new(peripherals.ADC1, adc_config);
     spawner.spawn(physical::current::task(adc, sensor_a, sensor_b).unwrap());
 
-    let wifi_controller = match WifiController::new(peripherals.WIFI, Default::default()) {
-        Ok(controller) => controller,
+    // The radio does one or the other, until the next reset (see Cargo.toml
+    // on esp-radio): provisioning always takes Wi-Fi.
+    match app_config {
+        Some(cfg) => match cfg.network.clone() {
+            Network::Wifi { ssid, password } => {
+                let (controller, seed) = start_wifi(peripherals.WIFI).await;
+                run_station_mode(spawner, controller, &ssid, &password, cfg, seed).await
+            }
+            Network::Thread { dataset } => {
+                let rng = thread_rng.expect("made above for this network");
+                run_thread_mode(spawner, peripherals.IEEE802154, rng, &dataset, cfg, flash).await
+            }
+        },
+        None => {
+            let (controller, seed) = start_wifi(peripherals.WIFI).await;
+            run_provisioning_mode(spawner, controller, flash, seed).await
+        }
+    }
+}
+
+/// The Wi-Fi controller, and a random seed for the network stack.
+async fn start_wifi(wifi: WIFI<'static>) -> (WifiController<'static>, u64) {
+    match WifiController::new(wifi, Default::default()) {
+        Ok(controller) => {
+            let rng = esp_hal::rng::Rng::new();
+            let seed = (rng.random() as u64) << 32 | rng.random() as u64;
+            (controller, seed)
+        }
         Err(err) => {
             error!("Failed to initialize Wi-Fi controller: {err:?} - local control only");
             idle_forever().await
         }
-    };
-
-    let rng = esp_hal::rng::Rng::new();
-    let seed = (rng.random() as u64) << 32 | rng.random() as u64;
-
-    match app_config {
-        Some(cfg) if !cfg.wifi_ssid.is_empty() => {
-            run_station_mode(spawner, wifi_controller, Interface::station(), cfg, seed).await
-        }
-        _ => {
-            run_provisioning_mode(
-                spawner,
-                wifi_controller,
-                Interface::access_point(),
-                flash,
-                seed,
-            )
-            .await
-        }
     }
+}
+
+#[allow(
+    clippy::large_stack_frames,
+    reason = "thread::start builds OpenThread's resources on the stack before mk_static! moves them into a StaticCell, once"
+)]
+async fn run_thread_mode(
+    spawner: Spawner,
+    radio: IEEE802154<'static>,
+    rng: ChaCha20Rng,
+    dataset: &[u8],
+    cfg: AppConfig,
+    flash: &'static SharedFlash,
+) -> ! {
+    info!("Joining the Thread network");
+    match thread::start(spawner, radio, rng, dataset, flash).await {
+        Ok((stack, ot)) => start_mqtt(spawner, stack, Resolver::Thread(ot), cfg),
+        Err(err) => error!("Failed to start Thread: {err:?} - local control only"),
+    }
+    idle_forever().await
+}
+
+/// Starts everything that talks to the broker, on whatever network. None of
+/// it blocks anything local: the network (re)connects in the background, and
+/// the MQTT client waits for it on its own.
+fn start_mqtt(spawner: Spawner, stack: Stack<'static>, resolver: Resolver, cfg: AppConfig) {
+    spawner.spawn(mqtt_client::task(stack, resolver, cfg).unwrap());
+    spawner.spawn(mqtt_handler::task().unwrap());
+    spawner.spawn(discovery::task().unwrap());
 }
 
 #[allow(
@@ -203,7 +252,6 @@ async fn main(spawner: Spawner) -> ! {
 async fn run_provisioning_mode(
     spawner: Spawner,
     mut controller: WifiController<'static>,
-    interface: Interface,
     flash: &'static SharedFlash,
     seed: u64,
 ) -> ! {
@@ -218,7 +266,7 @@ async fn run_provisioning_mode(
     }
 
     let (stack, runner) = embassy_net::new(
-        interface,
+        Interface::access_point(),
         wifi_ap::net_config(),
         mk_static!(StackResources<4>, StackResources::<4>::new()),
         seed,
@@ -240,7 +288,7 @@ async fn run_provisioning_mode(
     let cfg = provisioning_http::CONFIG_SUBMITTED.wait().await;
 
     match storage::save(&mut *flash.lock().await, &cfg).await {
-        Ok(()) => info!("Config saved - rebooting into station mode"),
+        Ok(()) => info!("Config saved - rebooting to join the network"),
         Err(err) => error!("Failed to save config: {err:?}"),
     }
 
@@ -256,31 +304,28 @@ async fn run_provisioning_mode(
 async fn run_station_mode(
     spawner: Spawner,
     mut controller: WifiController<'static>,
-    interface: Interface,
+    ssid: &str,
+    password: &str,
     cfg: AppConfig,
     seed: u64,
 ) -> ! {
-    info!("Joining Wi-Fi network {:?}", cfg.wifi_ssid);
+    info!("Joining Wi-Fi network {ssid:?}");
 
-    if let Err(err) = wifi_sta::configure(&mut controller, &cfg) {
+    if let Err(err) = wifi_sta::configure(&mut controller, ssid, password) {
         error!("Failed to configure Wi-Fi station: {err:?} - local control only");
         idle_forever().await;
     }
 
     let (stack, runner) = embassy_net::new(
-        interface,
+        Interface::station(),
         wifi_sta::net_config(),
         mk_static!(StackResources<4>, StackResources::<4>::new()),
         seed,
     );
 
-    // None of these block anything local: Wi-Fi (re)connects in the
-    // background, and the MQTT client waits for the network on its own.
     spawner.spawn(net_task(runner).unwrap());
     spawner.spawn(wifi_sta::connection_task(controller).unwrap());
-    spawner.spawn(mqtt_client::task(stack, cfg).unwrap());
-    spawner.spawn(mqtt_handler::task().unwrap());
-    spawner.spawn(discovery::task().unwrap());
+    start_mqtt(spawner, stack, Resolver::Dns, cfg);
 
     idle_forever().await
 }

@@ -1,8 +1,8 @@
 # Gate Link
 
-Firmware for the gate-link board (ESP32-C3, `pcb/`): a two-leaf gate controller, exposed to [Home Assistant](https://www.home-assistant.io/) over MQTT with [MQTT Discovery](https://www.home-assistant.io/integrations/mqtt/#mqtt-discovery). No manual YAML entity setup needed.
+Firmware for the gate-link board (ESP32-C6, `pcb/`): a two-leaf gate controller, exposed to [Home Assistant](https://www.home-assistant.io/) over MQTT (Wi-Fi or Thread) with [MQTT Discovery](https://www.home-assistant.io/integrations/mqtt/#mqtt-discovery). No manual YAML entity setup needed.
 
-`no_std` Rust on the [Embassy](https://embassy.dev/) async executor (via `esp-rtos`), targeting `riscv32imc-unknown-none-elf`.
+`no_std` Rust on the [Embassy](https://embassy.dev/) async executor (via `esp-rtos`), targeting `riscv32imac-unknown-none-elf`.
 
 ## Features
 
@@ -25,7 +25,7 @@ Firmware for the gate-link board (ESP32-C3, `pcb/`): a two-leaf gate controller,
 - Gate leaf position and wind-lock state persisted to flash, so a power
   loss doesn't lose track of where the gate was
 - First-boot provisioning: the device opens its own Wi-Fi hotspot with an
-  HTTP form to collect Wi-Fi + MQTT settings — no hardcoded credentials
+  HTTP form to collect the Wi-Fi or Thread network and the MQTT settings — no hardcoded credentials
 
 ## Hardware / wiring
 
@@ -34,7 +34,7 @@ The board is the gate-link PCB in `pcb/` (a git submodule; KiCad project in
 `src/physical/board.rs`; leaf timing and the motor wiring in
 `src/physical/gate_config.rs`.
 
-ESP32-C3-WROOM-02:
+ESP32-C6-WROOM-1:
 
 | Signal                                 | GPIO |
 |----------------------------------------|------|
@@ -42,7 +42,7 @@ ESP32-C3-WROOM-02:
 | Input expander interrupt (`INT_IN`)    | 3    |
 | Motor 1 / 2 current (`M1/M2_ISENSE_ADC`, ADC1) | 0 / 1 |
 | BOOT button (SW2, config reset)        | 9    |
-| USB (log, flashing)                    | 18 / 19 |
+| USB (log, flashing)                    | 12 / 13 |
 
 Output expander U14 (TCA9554, I2C address 0x21) - relays and triacs:
 
@@ -128,7 +128,7 @@ noise must stay well below that.
 The toolchain is pinned via `rust-toolchain.toml` to the `esp` channel,
 installed with [`espup`](https://github.com/esp-rs/espup) (its nightly
 compiler is what the code needs; it builds RISC-V too). The target
-(`riscv32imc-unknown-none-elf`) and `build-std` are already configured in
+(`riscv32imac-unknown-none-elf`) and `build-std` are already configured in
 `.cargo/config.toml`, so no extra flags are needed:
 
 ```sh
@@ -143,16 +143,45 @@ cargo run                          # builds, flashes and opens a serial monitor 
 
 ## First boot / provisioning
 
-1. On first boot (or after a config reset), the device has no stored Wi-Fi
-   credentials and opens an open (passwordless) hotspot named
+1. On first boot (or after a config reset), the device has no stored
+   network and opens an open (passwordless) hotspot named
    `mqtt-gate-setup` at `192.168.2.1`.
-2. Connect to it and open `http://192.168.2.1/` to fill in the Wi-Fi SSID/
-   password and MQTT broker host/port/credentials.
+2. Connect to it and open `http://192.168.2.1/` to fill in **either** the
+   Wi-Fi SSID/password **or** the Thread dataset (below), and the MQTT broker
+   host/port/credentials.
 3. Submitting the form persists the config to flash and reboots the device
-   into station mode, where it joins your Wi-Fi and connects to the broker.
+   which then joins that network and connects to the broker.
 4. To reprovision, hold the board's **BOOT** button (SW2, GPIO9) for 5 seconds
    during boot — this erases the stored config and drops back into
    provisioning mode.
+
+### Thread instead of Wi-Fi
+
+The ESP32-C6 can join a Thread mesh instead of Wi-Fi; everything else,
+MQTT included, stays the same. It needs:
+
+- A **Thread border router** that is on the same network as the broker, e.g.
+  Home Assistant's OpenThread Border Router add-on with its radio.
+- The network's **active operational dataset** (TLVs, hex). In Home
+  Assistant: Settings → Devices & services → Thread → Configure → the info
+  button of the network. It contains the network key: treat it like a
+  password.
+- A broker host the mesh can reach. Thread is IPv6 only: an IPv6 address
+  works directly, an IPv4 address needs NAT64 in the border router, a name
+  (also `homeassistant.local`) its DNS server.
+
+The radio does one or the other: which one is chosen at provisioning, and
+the hotspot always takes Wi-Fi. The device joins as an end device that
+doesn't sleep; it doesn't extend the mesh for others.
+
+### The C6's second core
+
+The ESP32-C6 has a 160 MHz high-performance core, which runs all of this,
+and a 20 MHz low-power one, which stays off. It is made for battery
+devices, to watch something while the main core sleeps. Here the mains is
+always there, its I2C is fixed to GPIO6/7 (JTAG on this board) and so
+can't reach the expanders, and splitting the gate logic over two cores
+would only add ways to fail.
 
 ## Home Assistant integration
 

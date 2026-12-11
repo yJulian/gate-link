@@ -19,6 +19,11 @@ partition_table = "partitions.csv"
 # - vendor/mqtt-async-embedded: the patched MQTT client
 members = ["gate-core", "app-core", "vendor/mqtt-async-embedded"]
 
+[features]
+# For emu/test_thread.py only: replaces the 802.15.4 radio by the one esp-emu
+# provides (src/infra/emu_radio.rs). Thread doesn't work on a chip with this.
+emu-radio = ["dep:esp-radio-rtos-driver"]
+
 [dependencies]
 app-core  = { path = "app-core" }
 gate-core = { path = "gate-core" }
@@ -40,6 +45,8 @@ embassy-net = { version = "0.9.1", features = [
   "dns",
   "log",
   "medium-ethernet",
+  "medium-ip",
+  "proto-ipv6",
   "tcp",
   "udp",
 ] }
@@ -51,9 +58,16 @@ esp-println = { version = "0.18.0", features = ["esp32c6", "log-04"] }
 embassy-executor = { version = "0.10.0", features = ["log"] }
 embassy-futures = "0.1.2"
 embassy-time = { version = "0.5.0", features = ["log"] }
-esp-radio = { version = "1.0.0-beta.1", features = [
+# `__docs_build` is esp-radio's private switch for building with Wi-Fi *and*
+# 802.15.4; all it does is skip the build script's check that only one of them
+# is enabled (hence the exact version: look again when updating). The check is
+# there because the two can't run at the same time - and they never do here:
+# the boot picks one (main.rs), and changing over takes a reset.
+esp-radio = { version = "=1.0.0-beta.1", features = [
+  "__docs_build",
   "esp-alloc",
   "esp32c6",
+  "ieee802154",
   "log-04",
   "unstable",
   "wifi",
@@ -71,6 +85,15 @@ smoltcp = { version = "0.13.0", default-features = false, features = [
   "socket-tcp",
   "socket-udp",
 ] }
+
+# Thread: OpenThread (prebuilt C library) on the C6's 802.15.4 radio, as an
+# embassy-net device.
+esp-radio-rtos-driver = { version = "0.4.2", optional = true }
+embassy-net-driver-channel = "0.4"
+openthread = { version = "0.5.0", default-features = false, features = ["log", "matter"] }
+openthread-driver-esp = { version = "0.1.0", features = ["esp32c6", "log"] }
+rand_chacha = { version = "0.10", default-features = false }
+tinyrlibc = { version = "0.5", default-features = false, features = ["strtoul", "utoa"] }
 
 critical-section = "1.2.0"
 embedded-hal     = "1.0.0"

@@ -6,6 +6,10 @@ use alloc::string::String;
 use core::fmt::Write as _;
 
 use crate::config::{MAX_CRED_LEN, MAX_HOST_LEN, MAX_PSK_LEN, MAX_SSID_LEN};
+use crate::thread::MAX_DATASET_LEN;
+
+/// Two digits per byte, and some room for whitespace copied along.
+const MAX_DATASET_HEX: usize = 2 * MAX_DATASET_LEN + 16;
 
 /// The config form, optionally with a validation error from the last submit.
 pub fn form_page(error: Option<&str>) -> String {
@@ -23,8 +27,14 @@ pub fn form_page(error: Option<&str>) -> String {
     let _ = write!(
         page,
         "<form method=\"post\" action=\"/\">\
-         <label>Wi-Fi SSID<br><input name=\"ssid\" required maxlength=\"{MAX_SSID_LEN}\"></label><br>\
+         <h2>Network</h2>\
+         <p>Fill in <b>either</b> Wi-Fi <b>or</b> Thread.</p>\
+         <label>Wi-Fi SSID<br><input name=\"ssid\" maxlength=\"{MAX_SSID_LEN}\"></label><br>\
          <label>Wi-Fi password<br><input name=\"wifi_password\" type=\"password\" maxlength=\"{MAX_PSK_LEN}\"></label><br>\
+         <label>Thread: active dataset TLVs (hex, from Home Assistant: Settings &rarr; \
+         Devices &amp; services &rarr; Thread &rarr; Configure &rarr; &#9432;)<br>\
+         <textarea name=\"thread_dataset\" rows=\"5\" cols=\"40\" maxlength=\"{MAX_DATASET_HEX}\"></textarea></label><br>\
+         <h2>MQTT</h2>\
          <label>MQTT host<br><input name=\"mqtt_host\" required maxlength=\"{MAX_HOST_LEN}\"></label><br>\
          <label>MQTT port<br><input name=\"mqtt_port\" type=\"number\" value=\"1883\" required></label><br>\
          <label>MQTT username (optional)<br><input name=\"mqtt_username\" maxlength=\"{MAX_CRED_LEN}\"></label><br>\
@@ -37,4 +47,4 @@ pub fn form_page(error: Option<&str>) -> String {
 
 /// Shown after a valid submission, right before the device reboots.
 pub const SAVED_PAGE: &str =
-    "<!doctype html><html><body><p>Saved. Rebooting into station mode...</p></body></html>";
+    "<!doctype html><html><body><p>Saved. Rebooting and joining the network...</p></body></html>";

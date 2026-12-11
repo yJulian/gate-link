@@ -47,6 +47,18 @@ def http_in_background(url: str, data: bytes | None, out: dict) -> threading.Thr
     return t
 
 
+def submit_form(emu: GateEmu, http: int, fields: dict) -> dict:
+    """Waits for the provisioning hotspot and submits its form from the
+    host's port `http`. Returns the served page and the response to it."""
+    if not emu.wait_for_log("starting provisioning hotspot", 3000):
+        raise RuntimeError("blank image did not start provisioning:\n" + "\n".join(emu.log()))
+    result: dict = {"form": {}, "saved": {}}
+    for data, out in (None, result["form"]), (urllib.parse.urlencode(fields).encode(), result["saved"]):
+        t = http_in_background(f"http://127.0.0.1:{http}/", data, out)
+        emu.run_until(lambda: not t.is_alive(), timeout_ms=120_000, step_ms=20)
+    return result
+
+
 def provision(broker_port: int, out_path: str, image: str = IMAGE) -> dict:
     """Submits the provisioning form of the blank `image` (Wi-Fi: esp-emu's
     AP, MQTT: the host broker on `broker_port`), waits for the firmware to
@@ -54,27 +66,15 @@ def provision(broker_port: int, out_path: str, image: str = IMAGE) -> dict:
     a test to check: the form page, the save response, whether it rebooted
     and connected, and the log."""
     http = free_port()
-    result: dict = {}
     # The firmware's AP is open: the emulator joins it without a password.
     with GateEmu(image, hostfwd={http: 80}, extra_args=("--wifi-fw-ap-password", "")) as emu:
         emu.boot()
-        if not emu.wait_for_log("starting provisioning hotspot", 3000):
-            raise RuntimeError("blank image did not start provisioning:\n" + "\n".join(emu.log()))
-        page: dict = {}
-        t = http_in_background(f"http://127.0.0.1:{http}/", None, page)
-        emu.run_until(lambda: not t.is_alive(), timeout_ms=120_000, step_ms=20)
-        result["form"] = page
-
-        form = urllib.parse.urlencode({
+        result = submit_form(emu, http, {
             "ssid": EMU_SSID,
             "wifi_password": EMU_PASSWORD,
             "mqtt_host": FIRMWARE_BROKER_HOST,
             "mqtt_port": str(broker_port),
-        }).encode()
-        saved: dict = {}
-        t = http_in_background(f"http://127.0.0.1:{http}/", form, saved)
-        emu.run_until(lambda: not t.is_alive(), timeout_ms=120_000, step_ms=20)
-        result["saved"] = saved
+        })
 
         # The firmware reboots itself into station mode and connects.
         result["rebooted"] = emu.run_until(lambda: emu.boots > 0, timeout_ms=5000, step_ms=10)
