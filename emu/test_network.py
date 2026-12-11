@@ -20,7 +20,7 @@ import unittest
 from broker import Broker
 from provision import CONNECTED_LOG, EMU_SSID, provision
 from gate_emu import (
-    A_CLOSE, A_OPEN, B_CLOSE, B_OPEN, BARRIER1, BOOT_BUTTON, SENSOR_A, SENSOR_B, IMAGE, LAMP,
+    A_CLOSE, A_OPEN, B_CLOSE, B_OPEN, BARRIER1, BARRIER_LATENCY_MS, BOOT_BUTTON, SENSOR_A, SENSOR_B, IMAGE, LAMP,
     LEAF_DELAY_MS, OVERRUN_MS, PUSH_BUTTON, RUN_MS, SSR2, SSR3, SSR4, GateTestCase, LeafModel,
     MotorWorld,
 )
@@ -104,6 +104,19 @@ class TestNetwork(GateTestCase):
         self.assertTrue(any(f'Joining Wi-Fi network "{EMU_SSID}"' in line for line in p["log"]))
 
     # -- station mode
+
+    def test_a_light_barrier_works_at_once_while_wifi_connects(self):
+        """The Wi-Fi driver computes the network's key for more than a second
+        when it connects: the gate must not wait for that."""
+        emu = self.emu
+        emu.reset()
+        emu.run(500)
+        latencies, n_log = [], len(emu.log())
+        while not any(CONNECTED_LOG in line for line in emu.log()[n_log:]) and len(latencies) < 1000:
+            latencies.append(emu.input_latency())
+            emu.run(20)
+        self.assertGreater(len(latencies), 20)
+        self.assertLess(max(latencies), BARRIER_LATENCY_MS, latencies)
 
     def test_publishes_discovery_and_initial_state(self):
         self.wait_for(lambda: all(self.sub.messages(t) for t in DISCOVERY), "discovery incomplete")

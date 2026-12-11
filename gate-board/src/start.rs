@@ -1,12 +1,17 @@
 //! Bringing the board up: the one place the two firmwares hand their
 //! peripherals to.
 
+use alloc::boxed::Box;
+use core::ffi::c_void;
+
 use embassy_executor::Spawner;
 use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcConfig, Attenuation};
 use esp_hal::gpio::{Input, InputConfig};
 use esp_hal::i2c::master::{Config as I2cConfig, I2c, SoftwareTimeout};
 use esp_hal::peripherals::{ADC1, GPIO0, GPIO1, GPIO3, GPIO8, GPIO10, I2C0};
 use esp_hal::time::{Duration, Instant, Rate};
+use esp_radio_rtos_driver::{max_task_priority, task_create};
+use esp_rtos::embassy::Executor;
 use gate_core::PowerDirection;
 use gate_core::storage::GateState;
 use log::error;
@@ -44,11 +49,50 @@ pub fn take_over_outputs(i2c: I2C0<'static>, sda: GPIO8<'static>, scl: GPIO10<'s
     }
 }
 
+/// For all the gate's tasks, the deepest of which writes to the flash.
+const STACK_SIZE: usize = 12 * 1024;
+
+struct Resources {
+    pins: BoardPins,
+    flash: &'static SharedFlash,
+    hooks: Hooks,
+}
+
 /// Starts local gate control: the gate itself (position and wind lock
 /// restored from flash), the warning light, the inputs and the motor
 /// current measurement. From then on push button, radio remote, wind guard
 /// and light barriers work, whatever the rest of the firmware does.
-pub async fn start(spawner: Spawner, pins: BoardPins, flash: &'static SharedFlash, hooks: Hooks) {
+///
+/// All of it runs in a thread of its own, above every other: the Wi-Fi driver
+/// computes a network's key for more than a second when it connects, and so
+/// does the cryptography of Matter, and neither a light barrier nor an end
+/// stop must wait for that. The gate's tasks only ever compute for a moment.
+/// The heap and `esp_rtos` must be up.
+pub fn start(pins: BoardPins, flash: &'static SharedFlash, hooks: Hooks) {
+    let resources = Box::into_raw(Box::new(Resources { pins, flash, hooks }));
+    // SAFETY: `thread` takes the box over, and it's never deleted.
+    unsafe {
+        task_create(
+            "gate",
+            thread,
+            resources.cast(),
+            max_task_priority(),
+            None,
+            STACK_SIZE,
+        );
+    }
+}
+
+extern "C" fn thread(resources: *mut c_void) {
+    // SAFETY: from `start`, for this one call.
+    let resources = *unsafe { Box::from_raw(resources.cast::<Resources>()) };
+    crate::mk_static!(Executor, Executor::new())
+        .run(|spawner| spawner.spawn(start_tasks(spawner, resources).unwrap()));
+}
+
+#[embassy_executor::task]
+async fn start_tasks(spawner: Spawner, resources: Resources) {
+    let Resources { pins, flash, hooks } = resources;
     let state = storage::load::<GateState>(&mut *flash.lock().await)
         .await
         .unwrap_or_default();

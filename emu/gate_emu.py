@@ -104,7 +104,7 @@ class GateEmu(Emulator):
         self.inputs = Pca9554()
         self.input_port = 0xFF  # all released (high)
         self._scheduled: list[tuple[int, int, bool]] = []  # (t_ns, bit, level)
-        self._int_low_at: list[int] = []
+        self.input_read_ms = 0.0  # when the firmware last read the inputs
         super().__init__(
             image, (BOOT_BUTTON, INPUT_INT), (), i2c=(I2C_SCL, I2C_SDA, (INPUT_EXPANDER, OUTPUT_EXPANDER)),
             **kwargs,
@@ -149,6 +149,7 @@ class GateEmu(Emulator):
         if addr == INPUT_EXPANDER:
             data = self.inputs.transaction(write, read_len, port)
             if read_len:  # reading clears the interrupt
+                self.input_read_ms = t_ns / MS
                 self._send_drive(t_ns, INPUT_INT, True)
             return True, data
         if addr == OUTPUT_EXPANDER:
@@ -176,6 +177,16 @@ class GateEmu(Emulator):
             powered, energized = self.levels[pwr], self.levels[dir_]
             for pin, on in sorted(((opening, powered and not energized), (closing, powered and energized)), key=lambda x: x[1]):
                 self._record(t_ns, pin, on)
+
+    def input_latency(self) -> float:
+        """Changes an input (IN8, which nothing is connected to) and returns
+        how long the firmware takes to read it: how long any other, like a
+        light barrier, has to wait right now."""
+        t0 = self.now_ms
+        self.set(IN8, not self.levels[IN8])
+        if not self.run_until(lambda: self.input_read_ms >= t0, 5000, step_ms=5):
+            raise AssertionError("the firmware doesn't read its inputs")
+        return self.input_read_ms - t0
 
     # -- what a test reads
 

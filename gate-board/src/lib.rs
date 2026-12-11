@@ -14,6 +14,8 @@
 
 #![no_std]
 
+extern crate alloc;
+
 pub mod board;
 pub mod boot_button;
 pub mod current;
@@ -45,7 +47,7 @@ macro_rules! mk_static {
     }};
 }
 
-/// How the firmware hears about the gate. Called from the gate's own tasks,
+/// How the firmware hears about the gate. Called from the gate's own thread,
 /// so neither may ever block.
 #[derive(Clone, Copy)]
 pub struct Hooks {

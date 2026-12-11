@@ -165,43 +165,42 @@ impl Controls {
         self.command.signal(command);
     }
 
+    /// Check and command are one step: whoever calls this may be interrupted
+    /// by the wind sensor, whose command must not be replaced by this one.
+    fn send_unless_locked(&self, command: GateCommand, name: &str) {
+        let sent = critical_section::with(|_| {
+            let locked = self.wind_locked();
+            if !locked {
+                self.send(command);
+            }
+            !locked
+        });
+        if !sent {
+            warn!("Gate locked by wind guard - ignoring {name}");
+        }
+    }
+
     pub fn wind_locked(&self) -> bool {
         self.wind_locked.load(Ordering::Relaxed)
     }
 
     pub fn open(&self) {
-        if self.wind_locked() {
-            warn!("Gate locked by wind guard - ignoring open()");
-            return;
-        }
-        self.send(GateCommand::Open);
+        self.send_unless_locked(GateCommand::Open, "open()");
     }
 
     pub fn close(&self) {
-        if self.wind_locked() {
-            warn!("Gate locked by wind guard - ignoring close()");
-            return;
-        }
-        self.send(GateCommand::Close);
+        self.send_unless_locked(GateCommand::Close, "close()");
     }
 
     pub fn stop(&self) {
-        if self.wind_locked() {
-            warn!("Gate locked by wind guard - ignoring stop()");
-            return;
-        }
-        self.send(GateCommand::Stop);
+        self.send_unless_locked(GateCommand::Stop, "stop()");
     }
 
     /// Local push button and radio remote: if the gate is moving, stop it.
     /// If it's idle and closed, open; idle and open, close. If it's idle
     /// mid-travel, go the opposite of the direction that was interrupted.
     pub fn impulse(&self) {
-        if self.wind_locked() {
-            warn!("Gate locked by wind guard - ignoring impulse");
-            return;
-        }
-        self.send(GateCommand::Impulse);
+        self.send_unless_locked(GateCommand::Impulse, "impulse");
     }
 
     /// Wind guard tripped: latches the lock and forces the gate open,

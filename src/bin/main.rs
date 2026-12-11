@@ -100,7 +100,7 @@ async fn main(spawner: Spawner) -> ! {
         current_b: peripherals.GPIO1,
         adc: peripherals.ADC1,
     };
-    gate_board::start(spawner, pins, flash, gate::HOOKS).await;
+    gate_board::start(pins, flash, gate::HOOKS);
 
     let wifi_controller = match WifiController::new(peripherals.WIFI, Default::default()) {
         Ok(controller) => controller,

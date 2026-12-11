@@ -21,6 +21,8 @@ embedded-storage       = "0.3.1"
 embedded-storage-async = "0.4.1"
 esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32c6", "embedded-storage", "log-04"] }
 esp-hal                = { version = "~1.2.3", features = ["esp32c6", "log-04", "unstable"] }
+esp-radio-rtos-driver  = "0.4"
+esp-rtos               = { version = "0.4.0", features = ["embassy", "esp-alloc", "esp-radio", "esp32c6", "log-04"] }
 esp-storage            = { version = "0.10.0", features = ["esp32c6", "embedded-storage"] }
 log                    = "0.4.27"
 nb                     = "1.1.0"
